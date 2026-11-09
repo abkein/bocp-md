@@ -1,0 +1,35 @@
+#pragma once
+
+#include "bocp/core.hpp"
+
+#include <cstdint>
+#include <mpi.h>
+#include <utility>
+#include <vector>
+
+namespace bocp {
+
+void mpi_check(int result, const char *operation);
+std::pair<std::int64_t, std::int64_t> tile_coordinates(std::int64_t index, std::int64_t blocks);
+
+class ForceCalculator {
+  public:
+    static constexpr std::int64_t tile_size = 256;
+    ForceCalculator(std::size_t n, MPI_Comm communicator, int threads);
+    // Updates all forces, including the background. Returns TOTAL pair energy
+    // if requested, and zero otherwise. All ranks must call with the same flag.
+    double evaluate(State &state, bool energy);
+    double last_seconds() const { return last_seconds_; }
+    std::size_t scratch_bytes() const;
+
+  private:
+    template <bool Energy> double compute(State &state);
+    std::size_t n_;
+    MPI_Comm communicator_;
+    int rank_{}, ranks_{}, threads_;
+    std::vector<Vectors> scratch_;
+    std::vector<double> energies_;
+    double last_seconds_{};
+};
+
+} // namespace bocp

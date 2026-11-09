@@ -1,0 +1,206 @@
+#include "bocp/core.hpp"
+#include "bocp/random.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numbers>
+#include <random>
+#include <stdexcept>
+
+namespace bocp {
+
+Vec3 Vec3::operator+(Vec3 b) const { return {x + b.x, y + b.y, z + b.z}; }
+Vec3 Vec3::operator-(Vec3 b) const { return {x - b.x, y - b.y, z - b.z}; }
+Vec3 Vec3::operator*(double a) const { return {a * x, a * y, a * z}; }
+double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+double norm(Vec3 a) { return std::sqrt(dot(a, a)); }
+
+Vectors::Vectors(std::size_t n) : data_(3 * n) {}
+Vec3 Vectors::get(std::size_t i) const { return {x()[i], y()[i], z()[i]}; }
+void Vectors::set(std::size_t i, Vec3 v) {
+    x()[i] = v.x;
+    y()[i] = v.y;
+    z()[i] = v.z;
+}
+
+void Sum::add(double value) {
+    const double next = sum_ + value;
+    correction_ +=
+        std::abs(sum_) >= std::abs(value) ? (sum_ - next) + value : (value - next) + sum_;
+    sum_ = next;
+}
+
+void initialize(State &state, double radius, double temperature, std::uint64_t seed) {
+    std::mt19937_64 engine(seed);
+    std::uniform_real_distribution<double> uniform(-1.0, 1.0);
+    std::normal_distribution<double> normal(0.0, std::sqrt(temperature));
+    for (std::size_t i = 0; i < state.position.size(); ++i) {
+        Vec3 p;
+        do {
+            p = {uniform(engine), uniform(engine), uniform(engine)};
+        } while (dot(p, p) >= 1.0);
+        state.position.set(i, p * radius);
+        state.velocity.set(i, {normal(engine), normal(engine), normal(engine)});
+    }
+}
+
+namespace {
+bool finite(Vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+
+Vec3 normal_vector(std::uint64_t seed, std::uint64_t particle, std::uint64_t stream) {
+    const auto u = detail::uniforms(seed, particle, stream);
+    const double a = std::sqrt(-2.0 * std::log(u[0]));
+    const double b = 2.0 * std::numbers::pi * u[1];
+    const double c = std::sqrt(-2.0 * std::log(u[2]));
+    const double d = 2.0 * std::numbers::pi * u[3];
+    return {a * std::cos(b), a * std::sin(b), c * std::cos(d)};
+}
+} // namespace
+
+bool reflected_drift(Vec3 &p, Vec3 &v, double radius, double dt) {
+    if (!finite(p) || !finite(v) || !(radius > 0.0) || !std::isfinite(radius) || !(dt >= 0.0) ||
+        !std::isfinite(dt))
+        return false;
+    constexpr double tolerance = 64.0 * std::numeric_limits<double>::epsilon();
+    double r = norm(p);
+    if (!std::isfinite(r) || r > radius * (1.0 + tolerance))
+        return false;
+    if (r > radius)
+        p = p * (radius / r); // only roundoff, not a wall offset
+    const double speed = norm(v);
+    if (!std::isfinite(speed))
+        return false;
+    if (speed == 0.0 || dt == 0.0)
+        return true;
+    const double length = speed * dt;
+    if (!std::isfinite(length))
+        return false;
+    const Vec3 direction = v * (1.0 / speed);
+    const double b = dot(p, direction);
+    const double c = std::max(0.0, radius * radius - dot(p, p));
+    const double root = std::sqrt(b * b + c);
+    // Rationalized positive root avoids cancellation for outward motion.
+    const double hit = b > 0.0 ? c / (root + b) : root - b;
+    if (length < hit) {
+        p = p + v * dt;
+    } else {
+        Vec3 contact = p + direction * hit;
+        const Vec3 n = contact * (1.0 / norm(contact));
+        double mu = std::clamp(dot(direction, n), 0.0, 1.0);
+        Vec3 tangent = direction - n * mu;
+        // Remove the roundoff-sized normal component before normalizing. Using
+        // sqrt(1-mu*mu) here would invent O(sqrt(epsilon)) transverse speed for
+        // a nearly radial collision.
+        tangent = tangent - n * dot(tangent, n);
+        const double tangent_length = norm(tangent);
+        const double component_norm = std::hypot(mu, tangent_length);
+        mu /= component_norm;
+        const double tangential = tangent_length / component_norm;
+        if (tangent_length > 0.0) {
+            tangent = tangent * (1.0 / tangent_length);
+        } else {
+            const Vec3 axis = std::abs(n.x) < 0.8 ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
+            tangent = axis - n * dot(axis, n);
+            tangent = tangent * (1.0 / norm(tangent));
+        }
+        double remaining = std::max(0.0, length - hit);
+        const double chord = 2.0 * radius * mu;
+        double angle = 0.0;
+        if (mu == 0.0) {
+            // At an exactly tangent surface start the billiard map is singular.
+            // Use its grazing limit: motion along the great circle.
+            angle = std::remainder(remaining / radius, 2.0 * std::numbers::pi);
+            remaining = 0.0;
+        } else {
+            if (remaining / chord > 0x1p52)
+                return false; // unresolved collision count
+            const double residual = std::fmod(remaining, chord);
+            // Derive the integer count from this same remainder. floor(x/chord)
+            // can round up while fmod still returns almost one whole chord.
+            const double flights = std::round((remaining - residual) / chord);
+            angle = std::remainder(flights * (2.0 * std::atan2(mu, tangential)),
+                                   2.0 * std::numbers::pi);
+            remaining = residual;
+        }
+        const double cosine = std::cos(angle), sine = std::sin(angle);
+        const Vec3 rotated_n = n * cosine + tangent * sine;
+        const Vec3 rotated_t = tangent * cosine - n * sine;
+        const Vec3 outgoing = rotated_n * (-mu) + rotated_t * tangential;
+        p = rotated_n * radius + outgoing * remaining;
+        v = outgoing * speed;
+    }
+    r = norm(p);
+    if (!finite(p) || !finite(v) || r > radius * (1.0 + tolerance))
+        return false;
+    if (r > radius)
+        p = p * (radius / r);
+    return true;
+}
+
+void kick(State &state, double dt) {
+    const auto n = static_cast<std::ptrdiff_t>(state.position.size());
+#pragma omp parallel for schedule(static)
+    for (std::ptrdiff_t i = 0; i < n; ++i)
+        state.velocity.set(i, state.velocity.get(i) + state.force.get(i) * dt);
+}
+
+void drift(State &state, double radius, double dt) {
+    const auto n = static_cast<std::ptrdiff_t>(state.position.size());
+    int invalid = 0;
+#pragma omp parallel for schedule(static) reduction(| : invalid)
+    for (std::ptrdiff_t i = 0; i < n; ++i) {
+        auto p = state.position.get(i), v = state.velocity.get(i);
+        if (!reflected_drift(p, v, radius, dt))
+            invalid = 1;
+        state.position.set(i, p);
+        state.velocity.set(i, v);
+    }
+    if (invalid)
+        throw std::runtime_error("Invalid reflected drift; check initial state or reduce timestep");
+}
+
+void thermostat(State &state, double temperature, double friction, double duration,
+                std::uint64_t seed, std::uint64_t stream) {
+    if (friction == 0.0 || duration == 0.0)
+        return;
+    const double decay = std::exp(-friction * duration);
+    const double sigma = std::sqrt(temperature * (-std::expm1(-2.0 * friction * duration)));
+    const auto n = static_cast<std::ptrdiff_t>(state.position.size());
+#pragma omp parallel for schedule(static)
+    for (std::ptrdiff_t i = 0; i < n; ++i)
+        state.velocity.set(i,
+                           state.velocity.get(i) * decay + normal_vector(seed, i, stream) * sigma);
+}
+
+bool finite_state(const State &state) {
+    int invalid = 0;
+    const auto n = static_cast<std::ptrdiff_t>(state.position.size());
+#pragma omp parallel for schedule(static) reduction(| : invalid)
+    for (std::ptrdiff_t i = 0; i < n; ++i)
+        if (!finite(state.position.get(i)) || !finite(state.velocity.get(i)) ||
+            !finite(state.force.get(i)))
+            invalid = 1;
+    return invalid == 0;
+}
+
+Observables observe(const State &state, double pair_energy) {
+    Sum kinetic, radius_squared;
+    const double n = static_cast<double>(state.position.size());
+    for (std::size_t i = 0; i < state.position.size(); ++i) {
+        kinetic.add(0.5 * dot(state.velocity.get(i), state.velocity.get(i)));
+        radius_squared.add(dot(state.position.get(i), state.position.get(i)));
+    }
+    const double r = std::cbrt(n), r2 = r * r;
+    Observables o{};
+    o.kinetic = kinetic.value() / n;
+    o.temperature = 2.0 * o.kinetic / 3.0;
+    o.pair = pair_energy / n;
+    o.background = radius_squared.value() / (2.0 * n) - 1.5 * r2;
+    o.background_self = 0.6 * r2;
+    o.electrostatic = o.pair + o.background + o.background_self;
+    o.total = o.electrostatic + o.kinetic;
+    return o;
+}
+
+} // namespace bocp

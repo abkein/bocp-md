@@ -1,0 +1,35 @@
+---
+Language:                             Cpp
+BasedOnStyle:                         LLVM
+AccessModifierOffset:                 -1
+AlignConsecutiveAssignments:          AcrossEmptyLinesAndComments
+AlignConsecutiveDeclarations:         false
+AlignEscapedNewlines:                 Left
+AlignOperands:                        false
+AllowShortBlocksOnASingleLine:        true
+AlwaysBreakTemplateDeclarations:      Yes
+IndentPPDirectives:                   None
+AllowShortFunctionsOnASingleLine:     Inline
+AllowShortIfStatementsOnASingleLine:  WithoutElse
+AllowShortLambdasOnASingleLine:       None
+AllowShortLoopsOnASingleLine:         true
+BraceWrapping:
+  AfterFunction:                      true
+BreakBeforeBraces:                    Custom
+BreakConstructorInitializers:         AfterColon
+BreakInheritanceList:                 AfterColon
+ColumnLimit:                          150
+IndentCaseLabels:                     true
+IndentWidth:                          2
+NamespaceIndentation:                 All
+ObjCBlockIndentWidth:                 2
+PenaltyBreakAssignment:               4
+ReflowComments:                       false
+SpaceAfterCStyleCast:                 true
+SpacesBeforeTrailingComments:         4
+SpacesInContainerLiterals:            false
+Standard:                             c++20
+TabWidth:                             2
+PointerAlignment:                     Left
+UseTab:                               Never
+...
