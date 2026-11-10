@@ -31,7 +31,7 @@ namespace bocp {
   Vec3 Vectors::get(const std::size_t i) const {
     return {.x = x()[i], .y = y()[i], .z = z()[i]};
   }
-  void Vectors::set(std::size_t i, Vec3 v) {
+  void Vectors::set(const std::size_t i, const Vec3& v) {
     x()[i] = v.x;
     y()[i] = v.y;
     z()[i] = v.z;
@@ -56,7 +56,7 @@ namespace bocp {
   }
 
   namespace {
-    bool finite(Vec3 v) {
+    bool finite(const Vec3& v) {
       return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
     }
 

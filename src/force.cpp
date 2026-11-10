@@ -130,7 +130,7 @@ namespace bocp {
         reduction(| : invalid)
     for (std::ptrdiff_t k = 0; k < static_cast<std::ptrdiff_t>(3 * n); ++k) {    // NOLINT(modernize-use-integer-sign-comparison)
       double sum = 0.0;
-      for (int t = 0; t < threads; ++t) { sum += scratch[t].data()[k]; }
+      for (int t = 0; t < threads; ++t) { sum += scratch[t].data()[k]; }    // cppcheck-suppress useStlAlgorithm
       force[k] = sum;
       if (!std::isfinite(sum)) { invalid = 1; }
     }

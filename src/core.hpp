@@ -18,7 +18,7 @@ namespace bocp {
   // Contiguous x[], y[], z[] storage, also used directly in MPI collectives.
   class Vectors {
    public:
-    explicit Vectors(std::size_t n = 0);
+    explicit Vectors(const std::size_t n = 0);
     [[nodiscard]] std::size_t size() const { return data_.size() / 3; }
     double* x() { return data_.data(); }
     double* y() { return data_.data() + size(); }
@@ -27,7 +27,7 @@ namespace bocp {
     [[nodiscard]] const double* y() const { return data_.data() + size(); }
     [[nodiscard]] const double* z() const { return data_.data() + 2 * size(); }
     [[nodiscard]] Vec3 get(std::size_t i) const;
-    void set(std::size_t i, Vec3 v);
+    void set(const std::size_t i, const Vec3& v);
     std::vector<double>& data() { return data_; }
     [[nodiscard]] const std::vector<double>& data() const { return data_; }
 

@@ -12,7 +12,7 @@
 #include <string>
 
 namespace {
-  void require(bool condition, const std::string& message) {
+  void require(const bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
   }
   double reference(bocp::State& state) {
@@ -38,7 +38,7 @@ namespace {
     return static_cast<double>(energy);
   }
 
-  void compare_forces(std::size_t n) {
+  void compare_forces(const std::size_t n) {
     bocp::State s(n), ref(n);
     bocp::initialize(s, std::cbrt(static_cast<double>(n)), 0.2, 91);
     ref.position          = s.position;

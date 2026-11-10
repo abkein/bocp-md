@@ -17,13 +17,13 @@
 #include <string>
 
 namespace {
-  void require(bool condition, const std::string& message) {
+  void require(const bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
   }
-  void near(double actual, double expected, double tolerance, const std::string& message) {
+  void near(const double actual, const double expected, const double tolerance, const std::string& message) {
     require(std::abs(actual - expected) <= tolerance, message + ": " + std::to_string(actual) + " != " + std::to_string(expected));
   }
-  void near(bocp::Vec3 a, bocp::Vec3 b, double tolerance, const std::string& message) {
+  void near(const bocp::Vec3& a, const bocp::Vec3& b, const double tolerance, const std::string& message) {
     if (!(bocp::norm(a - b) <= tolerance)) {
       std::ostringstream details;
       details << std::setprecision(17) << message << ": (" << a.x << ',' << a.y << ',' << a.z << ") != (" << b.x << ',' << b.y << ',' << b.z << ")";
@@ -32,7 +32,7 @@ namespace {
   }
 
   // Independent, sequential collision solver used only for non-grazing tests.
-  void reference_drift(bocp::Vec3& p, bocp::Vec3& v, double radius, double time) {
+  void reference_drift(bocp::Vec3& p, bocp::Vec3& v, const double radius, double time) {
     for (int collision = 0; time > 0.0; ++collision) {
       require(collision < 1000, "Reference collision loop limit");
       const double a = bocp::dot(v, v), b = bocp::dot(p, v);
@@ -124,7 +124,7 @@ namespace {
     require(!bocp::reflected_drift(p, v, 1, 1), "Outside state must fail");
   }
 
-  double harmonic_error(double dt, int steps, bool hits_wall) {
+  double harmonic_error(const double dt, const int steps, const bool hits_wall) {
     bocp::State s(1);
     const bocp::Vec3 initial{.x = 0.2, .y = 0.1, .z = 0.0};
     const bocp::Vec3 velocity = hits_wall ? bocp::Vec3{.x = 1.8, .y = 0.2, .z = 0.0} : bocp::Vec3{.x = 0.0, .y = 0.2, .z = 0.0};
