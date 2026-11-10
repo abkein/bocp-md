@@ -44,7 +44,7 @@
     };
 
     editorconfig-checker = {
-      command = "${pkgs.lib.getExe pkgs.editorconfig-checker}";
+      command = "${pkgs.editorconfig-checker}/bin/editorconfig-checker";
       options = [ "-fix" ];
       includes = [ "*" ];
       excludes = [ ];
