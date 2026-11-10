@@ -6,9 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <exception>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -24,22 +22,38 @@ namespace {
     return std::generic_category().message(errnum);
   }
 
-  // C11 exclusive creation avoids the check-then-truncate race of exists()+ofstream.
+  // C++20 ofstream has no exclusive-create mode. Keep C11 "wx" to atomically
+  // refuse existing files, with RAII ownership and checked writes/close.
   class Output {
+    struct FileCloser {
+      // unique_ptr transfers ownership to its deleter; no GSL dependency is needed.
+      void operator()(std::FILE* file) const noexcept { std::fclose(file); }    // NOLINT(cppcoreguidelines-owning-memory)
+    };
+
    public:
-    explicit Output(const bocp::Config& config) {
-      file.open(config.output.c_str(), config.overwrite ? std::ios::out : std::ios::out | std::ios::app);
-      if (file.fail()) { throw std::runtime_error("Cannot create " + config.output + ": " + safe_strerror(errno)); }
+    explicit Output(const bocp::Config& config) :
+        // Ownership transfers directly into the RAII handle.
+        file(std::fopen(config.output.c_str(), config.overwrite ? "w" : "wx")),    // NOLINT(cppcoreguidelines-owning-memory)
+        path(config.output) {
+      if (!file) { throw std::runtime_error("Cannot create " + path + ": " + safe_strerror(errno)); }
     }
     ~Output()                        = default;
     Output(const Output&)            = delete;
     Output(Output&&)                 = delete;
     Output& operator=(const Output&) = delete;
     Output& operator=(Output&&)      = delete;
-    void write(const std::string& text) { file << text << std::endl; }
+    void write(const std::string& text) {
+      if (std::fwrite(text.data(), 1, text.size(), file.get()) != text.size() || std::fflush(file.get()) != 0) {
+        throw std::runtime_error("Failed to write " + path + ": " + safe_strerror(errno));
+      }
+    }
+    void close() {
+      if (std::fclose(file.release()) != 0) { throw std::runtime_error("Failed to close " + path + ": " + safe_strerror(errno)); }
+    }
 
    private:
-    std::ofstream file;
+    std::unique_ptr<std::FILE, FileCloser> file;
+    std::string path;
   };
 
   std::string metadata(const bocp::Config& c, int ranks, int threads, std::size_t scratch_bytes) {
@@ -155,6 +169,7 @@ namespace {
       std::ostringstream footer;
       footer << std::setprecision(17) << "# elapsed_seconds=" << MPI_Wtime() - start << '\n';
       output->write(footer.str());
+      output->close();
       std::cerr << "Output: " << config.output << '\n';
     }
     return 0;
