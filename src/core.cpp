@@ -37,10 +37,10 @@ namespace bocp {
     z()[i] = v.z;
   }
 
-  void Sum::add(const double value) {
-    const double next  = sum_ + value;
-    correction_       += std::abs(sum_) >= std::abs(value) ? (sum_ - next) + value : (value - next) + sum_;
-    sum_               = next;
+  void Sum::add(const double val) {
+    const double next  = sum + val;
+    correction        += std::abs(sum) >= std::abs(val) ? (sum - next) + val : (val - next) + sum;
+    sum                = next;
   }
 
   void initialize(State& state, const double radius, const double temperature, const std::uint64_t seed) {

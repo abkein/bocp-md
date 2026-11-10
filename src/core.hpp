@@ -43,10 +43,10 @@ namespace bocp {
   class Sum {
    public:
     void add(const double value);
-    [[nodiscard]] double value() const { return sum_ + correction_; }
+    [[nodiscard]] double value() const { return sum + correction; }
 
    private:
-    double sum_{}, correction_{};
+    double sum{}, correction{};
   };
 
   void initialize(State& state, const double radius, const double temperature, const std::uint64_t seed);

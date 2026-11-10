@@ -27,7 +27,7 @@ namespace {
   class Output {
     struct FileCloser {
       // unique_ptr transfers ownership to its deleter; no GSL dependency is needed.
-      void operator()(std::FILE* file) const noexcept { std::fclose(file); }    // NOLINT(cppcoreguidelines-owning-memory)
+      void operator()(std::FILE* f) const noexcept { std::fclose(f); }    // NOLINT(cppcoreguidelines-owning-memory)
     };
 
    public:
