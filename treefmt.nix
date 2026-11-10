@@ -16,23 +16,33 @@
     ];
   };
 
-  programs = {
-    nixfmt = {
-      enable = true;
-      strict = true;
+  programs =
+    let
+      clang-tools = pkgs.llvmPackages_22.clang-tools;
+    in
+    {
+      nixfmt = {
+        enable = true;
+        strict = true;
+      };
+
+      jsonfmt.enable = true;
+
+      clang-format = {
+        enable = true;
+        package = clang-tools;
+      };
+      clang-tidy = {
+        enable = true;
+        package = clang-tools;
+      };
+
+      nixf-diagnose = {
+        enable = true;
+        variableLookup = true;
+        ignore = [ ];
+      };
     };
-
-    jsonfmt.enable = true;
-
-    clang-format.enable = true;
-    clang-tidy.enable = true;
-
-    nixf-diagnose = {
-      enable = true;
-      variableLookup = true;
-      ignore = [ ];
-    };
-  };
 
   settings.formatter = {
     nixfmt.options = [ "--verify" ];
