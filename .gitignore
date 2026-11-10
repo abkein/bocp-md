@@ -2,3 +2,6 @@
 /result
 *.csv
 __pycache__/
+.envrc
+.vscode
+.cache

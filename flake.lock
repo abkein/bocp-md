@@ -555,7 +555,11 @@
           "system-flake",
           "nixpkgs"
         ],
-        "system-flake": "system-flake"
+        "system-flake": "system-flake",
+        "treefmt-nix": [
+          "system-flake",
+          "treefmt-nix"
+        ]
       }
     },
     "rust-overlay": {

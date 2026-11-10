@@ -3,17 +3,20 @@
     system-flake.url = "path:/home/kein/nixos-configuration";
     nixpkgs.follows = "system-flake/nixpkgs";
     flake-utils.follows = "system-flake/flake-utils";
+    treefmt-nix.follows = "system-flake/treefmt-nix";
   };
 
   outputs =
-    { nixpkgs, flake-utils, ... }:
+    { nixpkgs, flake-utils, ... }@inputs:
     flake-utils.lib.eachDefaultSystem (
       system:
       let
         pkgs = import nixpkgs { inherit system; };
         bocp = pkgs.callPackage ./bocp.nix { };
+        treefmtEval = (inputs.treefmt-nix.lib.evalModule pkgs ./treefmt.nix).config.build;
       in
       {
+        formatter = treefmtEval.wrapper;
         packages = {
           inherit bocp;
           default = bocp;

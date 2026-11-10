@@ -2,19 +2,22 @@
 Language:                             Cpp
 BasedOnStyle:                         LLVM
 AccessModifierOffset:                 -1
-AlignConsecutiveAssignments:          AcrossEmptyLinesAndComments
+AlignConsecutiveAssignments:
+  Enabled:                   true
+  AcrossEmptyLines:          false
+  AcrossComments:            false
+  AlignCompound:             true
 AlignConsecutiveDeclarations:         false
-AlignEscapedNewlines:                 Left
 AlignOperands:                        false
+AlignEscapedNewlines:                 Left
+AlignTrailingComments:                true
 AllowShortBlocksOnASingleLine:        true
 AlwaysBreakTemplateDeclarations:      Yes
-IndentPPDirectives:                   None
+IndentPPDirectives:                   Leave
 AllowShortFunctionsOnASingleLine:     Inline
 AllowShortIfStatementsOnASingleLine:  WithoutElse
 AllowShortLambdasOnASingleLine:       None
 AllowShortLoopsOnASingleLine:         true
-BraceWrapping:
-  AfterFunction:                      true
 BreakBeforeBraces:                    Custom
 BreakConstructorInitializers:         AfterColon
 BreakInheritanceList:                 AfterColon
