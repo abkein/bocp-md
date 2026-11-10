@@ -11,9 +11,8 @@
       ".gitattributes"
       ".gitignore"
       "**/shadow/*"
-      ".vscode/**"
-      ".cache/**"
-      "build/**"
+      ".cache/*"
+      "build/*"
     ];
   };
 
