@@ -142,7 +142,7 @@ namespace bocp {
   void kick(State& state, const double dt) {
     const auto n = static_cast<std::ptrdiff_t>(state.position.size());
 
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for default(none) shared(state) firstprivate(n, dt) schedule(static)
     for (std::ptrdiff_t i = 0; i < n; ++i) { state.velocity.set(i, state.velocity.get(i) + state.force.get(i) * dt); }
   }
 
@@ -150,7 +150,7 @@ namespace bocp {
     const auto n = static_cast<std::ptrdiff_t>(state.position.size());
     int invalid  = 0;
 
-    #pragma omp parallel for schedule(static) reduction(| : invalid)
+    #pragma omp parallel for default(none) shared(state) firstprivate(n, radius, dt) schedule(static) reduction(| : invalid)
     for (std::ptrdiff_t i = 0; i < n; ++i) {
       auto p = state.position.get(i), v = state.velocity.get(i);
       if (!reflected_drift(p, v, radius, dt)) { invalid = 1; }
@@ -166,7 +166,7 @@ namespace bocp {
     const double sigma = std::sqrt(temperature * (-std::expm1(-2.0 * friction * duration)));
     const auto n       = static_cast<std::ptrdiff_t>(state.position.size());
 
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for default(none) shared(state) firstprivate(n, decay, sigma, seed, stream) schedule(static)
     for (std::ptrdiff_t i = 0; i < n; ++i) { state.velocity.set(i, state.velocity.get(i) * decay + normal_vector(seed, i, stream) * sigma); }
   }
 
@@ -174,7 +174,7 @@ namespace bocp {
     int invalid  = 0;
     const auto n = static_cast<std::ptrdiff_t>(state.position.size());
 
-    #pragma omp parallel for schedule(static) reduction(| : invalid)
+    #pragma omp parallel for default(none) shared(state) firstprivate(n) schedule(static) reduction(| : invalid)
     for (std::ptrdiff_t i = 0; i < n; ++i) {
       if (!finite(state.position.get(i)) || !finite(state.velocity.get(i)) || !finite(state.force.get(i))) { invalid = 1; }
     }

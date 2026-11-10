@@ -55,32 +55,39 @@ namespace bocp {
 
   template <bool Energy>
   double ForceCalculator::compute(State& state) {
-    const double start     = MPI_Wtime();
-    const auto blocks      = (n_ + tile_size - 1) / tile_size;
+    const double start = MPI_Wtime();
+    // Name the data used by OpenMP regions explicitly instead of implicitly
+    // accessing the calculator through this.
+    const auto n      = n_;
+    const int threads = threads_, rank = rank_, ranks = ranks_;
+    auto& scratch          = scratch_;
+    auto& energies         = energies_;
+    const auto blocks      = (n + tile_size - 1) / tile_size;
     const auto tiles       = blocks * (blocks + 1) / 2;
-    const auto local_tiles = std::cmp_greater(tiles, rank_) ? (tiles - 1 - rank_) / ranks_ + 1 : 0;
+    const auto local_tiles = std::cmp_greater(tiles, rank) ? (tiles - 1 - rank) / ranks + 1 : 0;
     const auto* px         = state.position.x();
     const auto* py         = state.position.y();
     const auto* pz         = state.position.z();
     int invalid            = 0;
-    std::ranges::fill(energies_.begin(), energies_.end(), 0.0);
+    std::ranges::fill(energies.begin(), energies.end(), 0.0);
     // Clear even unused buffers if an OpenMP runtime supplies fewer threads.
-    #pragma omp parallel for num_threads(threads_) schedule(static)
-    for (int t = 0; t < threads_; ++t) { std::fill(scratch_[t].data().begin(), scratch_[t].data().end(), 0.0); }
+    #pragma omp parallel for default(none) shared(scratch) firstprivate(threads) num_threads(threads) schedule(static)
+    for (int t = 0; t < threads; ++t) { std::fill(scratch[t].data().begin(), scratch[t].data().end(), 0.0); }
 
-    #pragma omp parallel num_threads(threads_) reduction(| : invalid)
+    #pragma omp parallel default(none) shared(scratch, energies) firstprivate(n, rank, ranks, blocks, local_tiles, px, py, pz) num_threads(threads) \
+        reduction(| : invalid)
     {
       const int thread = omp_get_thread_num();
-      auto* fx         = scratch_[thread].x();
-      auto* fy         = scratch_[thread].y();
-      auto* fz         = scratch_[thread].z();
+      auto* fx         = scratch[thread].x();
+      auto* fy         = scratch[thread].y();
+      auto* fz         = scratch[thread].z();
       Sum energy;    //NOLINT(misc-const-correctness)
 
       #pragma omp for schedule(static)
       for (std::size_t local = 0; local < local_tiles; ++local) {
-        const auto [row, column] = tile_coordinates(rank_ + local * ranks_, blocks);
-        const auto i_end         = std::min<std::size_t>((row + 1) * tile_size, n_);
-        const auto j_end         = std::min<std::size_t>((column + 1) * tile_size, n_);
+        const auto [row, column] = tile_coordinates(rank + local * ranks, blocks);
+        const auto i_end         = std::min<std::size_t>((row + 1) * tile_size, n);
+        const auto j_end         = std::min<std::size_t>((column + 1) * tile_size, n);
         for (auto i = row * tile_size; i < i_end; ++i) {
           const auto j_start = row == column ? i + 1 : column * tile_size;
           double sx = 0.0, sy = 0.0, sz = 0.0, e = 0.0;
@@ -115,14 +122,15 @@ namespace bocp {
           invalid |= bad_pair;
         }
       }
-      if constexpr (Energy) { energies_[thread] = energy.value(); }
+      if constexpr (Energy) { energies[thread] = energy.value(); }
     }
     auto& force = state.force.data();
 
-    #pragma omp parallel for num_threads(threads_) schedule(static) reduction(| : invalid)
-    for (std::ptrdiff_t k = 0; k < static_cast<std::ptrdiff_t>(3 * n_); ++k) {    // NOLINT(modernize-use-integer-sign-comparison)
+    #pragma omp parallel for default(none) shared(scratch, force) firstprivate(n, threads) num_threads(threads) schedule(static) \
+        reduction(| : invalid)
+    for (std::ptrdiff_t k = 0; k < static_cast<std::ptrdiff_t>(3 * n); ++k) {    // NOLINT(modernize-use-integer-sign-comparison)
       double sum = 0.0;
-      for (int t = 0; t < threads_; ++t) { sum += scratch_[t].data()[k]; }
+      for (int t = 0; t < threads; ++t) { sum += scratch[t].data()[k]; }
       force[k] = sum;
       if (!std::isfinite(sum)) { invalid = 1; }
     }
@@ -131,8 +139,8 @@ namespace bocp {
     if (any_invalid) { throw std::runtime_error("Coincident particles or nonfinite Coulomb force; reduce timestep"); }
     mpi_check(MPI_Allreduce(MPI_IN_PLACE, force.data(), static_cast<int>(force.size()), MPI_DOUBLE, MPI_SUM, communicator_), "MPI_Allreduce(forces)");
 
-    #pragma omp parallel for num_threads(threads_) schedule(static) reduction(| : invalid)
-    for (std::ptrdiff_t k = 0; k < static_cast<std::ptrdiff_t>(3 * n_); ++k) {    // NOLINT(modernize-use-integer-sign-comparison)
+    #pragma omp parallel for default(none) shared(force, state) firstprivate(n) num_threads(threads) schedule(static) reduction(| : invalid)
+    for (std::ptrdiff_t k = 0; k < static_cast<std::ptrdiff_t>(3 * n); ++k) {    // NOLINT(modernize-use-integer-sign-comparison)
       force[k] -= state.position.data()[k];
       if (!std::isfinite(force[k])) { invalid = 1; }
     }
@@ -140,11 +148,11 @@ namespace bocp {
     double pair_energy = 0.0;    //NOLINT(misc-const-correctness)
     if constexpr (Energy) {
       Sum local_energy;
-      for (double const e : energies_) { local_energy.add(e); }
+      for (double const e : energies) { local_energy.add(e); }
       const double local = local_energy.value();
       // Rank contributions are small metadata; gather them to all ranks so
       // that their final sum also uses compensated accumulation.
-      std::vector<double> rank_energies(ranks_);
+      std::vector<double> rank_energies(ranks);
       mpi_check(MPI_Allgather(&local, 1, MPI_DOUBLE, rank_energies.data(), 1, MPI_DOUBLE, communicator_), "MPI_Allgather(energies)");
       Sum total;
       for (double const e : rank_energies) { total.add(e); }
