@@ -1,5 +1,6 @@
 #pragma once
 
+#include "build_options.hpp"
 #include "core.hpp"
 
 #include <cstddef>
@@ -9,7 +10,11 @@
 
 namespace bocp {
 
-  void mpi_check(int result, const char* operation);
+  void mpi_check(const int result, const char* operation);
+  // The MPI call is evaluated before this wrapper, even when checking is off.
+  inline void mpi_check_hot(const int result, const char* operation) noexcept(!check_mpi_hot) {    // NOLINT(bugprone-exception-escape)
+    if constexpr (check_mpi_hot) { mpi_check(result, operation); }                                 // cppcheck-suppress throwInNoexceptFunction
+  }
   std::pair<std::size_t, std::size_t> tile_coordinates(std::size_t index, std::size_t blocks) noexcept(true);
 
   class ForceCalculator {

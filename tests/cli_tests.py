@@ -39,6 +39,14 @@ def read_csv(path, expected_fields):
     return rows
 
 
+def read_metadata(path):
+    return dict(
+        line[2:].rstrip().split("=", 1)
+        for line in path.read_text().splitlines()
+        if line.startswith("# ") and "=" in line
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", required=True)
@@ -159,6 +167,86 @@ def main():
     ]
     for options in invalid:
         invoke(options, ranks=2, success=False)
+
+    for options in [
+        ["--init", "fcc"],
+        ["--min-distance", "-0.1"],
+        ["--max-tries", "0"],
+        ["--bcc-dx", "0.2"],
+        ["--init", "bcc", "--bcc-dx", "1"],
+        ["--init", "bcc", "--bcc-dy", "-0.1"],
+        ["--init", "bcc", "--min-distance", "0.1"],
+    ]:
+        invoke([*base, *options], ranks=2, success=False)
+
+    failure = invoke(
+        [
+            "--particles",
+            "2",
+            "--benchmark",
+            "--min-distance",
+            "10",
+            "--max-tries",
+            "3",
+            "--output",
+            str(args.work_dir / "impossible.csv"),
+            "--overwrite",
+        ],
+        ranks=2,
+        success=False,
+    )
+    assert "ion 2 of 2" in failure.stderr and "MAXTRY=3" in failure.stderr, failure.stderr
+
+    # The re-cut BCC count must reach every rank, and all output normalizations
+    # must use that actual count. Verify both an undisplaced and displaced cut.
+    for offsets in [[], ["--bcc-dx", "0.125", "--bcc-dy", "0.25", "--bcc-dz", "0.375"]]:
+        reference = None
+        for ranks in [1, 3]:
+            output = args.work_dir / f"bcc-{bool(offsets)}-r{ranks}.csv"
+            invoke(
+                [
+                    "--particles",
+                    "1000",
+                    "--gamma",
+                    "2",
+                    "--dt",
+                    "0.0002",
+                    "--equil-steps",
+                    "2",
+                    "--steps",
+                    "3",
+                    "--sample-every",
+                    "1",
+                    "--init",
+                    "bcc",
+                    *offsets,
+                    "--threads",
+                    "2",
+                    "--output",
+                    str(output),
+                    "--overwrite",
+                ],
+                ranks,
+            )
+            metadata = read_metadata(output)
+            actual = int(metadata["particles"])
+            assert int(metadata["requested_particles"]) == 1000
+            assert metadata["initialization"] == "bcc" and int(metadata["bcc_iterations"]) > 0
+            assert math.isclose(float(metadata["radius"]), actual ** (1 / 3), rel_tol=1e-14)
+            if not offsets:
+                assert actual != 1000 and int(metadata["bcc_iterations"]) > 1
+            rows = read_csv(output, SIMULATION_FIELDS)
+            for row in rows:
+                assert math.isclose(float(row["background_self_per_ion"]), 0.6 * actual ** (2 / 3), rel_tol=1e-14)
+            if reference is not None:
+                assert reference[0] == actual
+                for expected, row in zip(reference[1], rows, strict=True):
+                    for field in SIMULATION_FIELDS:
+                        if field not in {"phase", "elapsed_seconds", "force_seconds"}:
+                            assert math.isclose(
+                                float(expected[field]), float(row[field]), rel_tol=3e-11, abs_tol=3e-11
+                            ), field
+            reference = actual, rows
 
     # NVE starts without a thermostat, and endpoints are written even for long sampling intervals.
     output = args.work_dir / "nve.csv"

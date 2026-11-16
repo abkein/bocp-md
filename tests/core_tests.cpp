@@ -193,7 +193,8 @@ namespace {
 
   void initialization() {
     bocp::State s(50000);
-    bocp::initialize(s, 2, 0.5, 5);
+    // This statistical test uses independent uniform samples, with no exclusion.
+    bocp::initialize(s, 2, 0.5, 5, {.min_distance = 0.0});
     bocp::Sum r2;
     for (std::size_t i = 0; i < s.position.size(); ++i) {
       const double r = bocp::norm(s.position.get(i));

@@ -1,4 +1,5 @@
 #include "core.hpp"
+#include "build_options.hpp"
 #include "random.hpp"
 
 #include <algorithm>
@@ -7,7 +8,6 @@
 #include <cstdint>
 #include <limits>
 #include <numbers>
-#include <random>
 #include <stdexcept>
 
 namespace bocp {
@@ -27,7 +27,7 @@ namespace bocp {
     return std::sqrt(dot(a, a));
   }
 
-  Vectors::Vectors(const std::size_t n) noexcept(true) : data_(3 * n) {}
+  Vectors::Vectors(const std::size_t n) : data_(3 * n) {}
   Vec3 Vectors::get(const std::size_t i) const noexcept(true) {
     return {.x = x()[i], .y = y()[i], .z = z()[i]};
   }
@@ -43,24 +43,12 @@ namespace bocp {
     sum                = next;
   }
 
-  void initialize(State& state, const double radius, const double temperature, const std::uint64_t seed) noexcept(true) {
-    std::mt19937_64 engine(seed);
-    std::uniform_real_distribution<double> uniform(-1.0, 1.0);
-    std::normal_distribution<double> normal(0.0, std::sqrt(temperature));
-    for (std::size_t i = 0; i < state.position.size(); ++i) {
-      Vec3 p;
-      do { p = {.x = uniform(engine), .y = uniform(engine), .z = uniform(engine)}; } while (dot(p, p) >= 1.0);
-      state.position.set(i, p * radius);
-      state.velocity.set(i, {.x = normal(engine), .y = normal(engine), .z = normal(engine)});
-    }
-  }
-
   namespace {
-    bool finite(const Vec3& v) noexcept(false) {
-      return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    bool finite(const Vec3& v) noexcept(true) {
+      return finite_or_unchecked(v.x) && finite_or_unchecked(v.y) && finite_or_unchecked(v.z);
     }
 
-    Vec3 normal_vector(std::uint64_t seed, std::uint64_t particle, std::uint64_t stream) noexcept(true) {
+    Vec3 normal_vector(const std::uint64_t seed, const std::uint64_t particle, const std::uint64_t stream) noexcept(true) {
       const auto u   = detail::uniforms(seed, particle, stream);
       const double a = std::sqrt(-2.0 * std::log(u[0]));
       const double b = 2.0 * std::numbers::pi * u[1];
@@ -71,16 +59,16 @@ namespace bocp {
   }    // namespace
 
   bool reflected_drift(Vec3& p, Vec3& v, const double radius, const double dt) noexcept(true) {
-    if (!finite(p) || !finite(v) || !(radius > 0.0) || !std::isfinite(radius) || !(dt >= 0.0) || !std::isfinite(dt)) { return false; }
+    if (!finite(p) || !finite(v) || !(radius > 0.0) || !finite_or_unchecked(radius) || !(dt >= 0.0) || !finite_or_unchecked(dt)) { return false; }
     constexpr double tolerance = 64.0 * std::numeric_limits<double>::epsilon();
     double r                   = norm(p);
-    if (!std::isfinite(r) || r > radius * (1.0 + tolerance)) { return false; }
+    if (!finite_or_unchecked(r) || r > radius * (1.0 + tolerance)) { return false; }
     if (r > radius) { p = p * (radius / r); }    // only roundoff, not a wall offset
     const double speed = norm(v);
-    if (!std::isfinite(speed)) { return false; }
+    if (!finite_or_unchecked(speed)) { return false; }
     if (speed == 0.0 || dt == 0.0) { return true; }
     const double length = speed * dt;
-    if (!std::isfinite(length)) { return false; }
+    if (!finite_or_unchecked(length)) { return false; }
     const Vec3 direction = v * (1.0 / speed);
     const double b       = dot(p, direction);
     const double c       = std::max(0.0, radius * radius - dot(p, p));
@@ -160,7 +148,8 @@ namespace bocp {
     if (invalid != 0) { throw std::runtime_error("Invalid reflected drift; check initial state or reduce timestep"); }
   }
 
-  void thermostat(State& state, double temperature, double friction, double duration, std::uint64_t seed, std::uint64_t stream) noexcept(true) {
+  void thermostat(State& state, const double temperature, const double friction, const double duration, const std::uint64_t seed,
+                  const std::uint64_t stream) noexcept(true) {
     if (friction == 0.0 || duration == 0.0) { return; }
     const double decay = std::exp(-friction * duration);
     const double sigma = std::sqrt(temperature * (-std::expm1(-2.0 * friction * duration)));
@@ -170,7 +159,8 @@ namespace bocp {
     for (std::ptrdiff_t i = 0; i < n; ++i) { state.velocity.set(i, state.velocity.get(i) * decay + normal_vector(seed, i, stream) * sigma); }
   }
 
-  bool finite_state(const State& state) {
+  bool finite_state(const State& state) noexcept(true) {
+    if constexpr (fast_math) { return true; }
     int invalid  = 0;
     const auto n = static_cast<std::ptrdiff_t>(state.position.size());
 
@@ -181,7 +171,7 @@ namespace bocp {
     return invalid == 0;
   }
 
-  Observables observe(const State& state, double pair_energy) noexcept(true) {
+  Observables observe(const State& state, const double pair_energy) noexcept(true) {
     Sum kinetic, radius_squared;
     const auto n = static_cast<double>(state.position.size());
     for (std::size_t i = 0; i < state.position.size(); ++i) {

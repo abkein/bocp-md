@@ -1,8 +1,9 @@
 #include "config.hpp"
+#include "build_options.hpp"
+#include "core.hpp"
 
 #include <charconv>
 #include <climits>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -15,7 +16,7 @@
 namespace bocp {
   namespace {
     template <typename T>
-    T number(std::string_view text, const std::string& option) {
+    T number(const std::string_view text, const std::string& option) {
       T value{};
       const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
       if (error != std::errc{} || end != text.data() + text.size()) {
@@ -25,7 +26,7 @@ namespace bocp {
     }
   }    // namespace
 
-  Config parse_config(int argc, char** argv) {
+  Config parse_config(const int argc, char** argv) {
     Config c;
     std::set<std::string> seen;
     for (int i = 1; i < argc; ++i) {
@@ -45,7 +46,8 @@ namespace bocp {
       }
       const bool known = option == "--particles" || option == "--gamma" || option == "--dt" || option == "--equil-steps" || option == "--steps"
                       || option == "--seed" || option == "--friction" || option == "--sample-every" || option == "--output" || option == "--threads"
-                      || option == "--benchmark-repeats";
+                      || option == "--benchmark-repeats" || option == "--init" || option == "--min-distance" || option == "--max-tries"
+                      || option == "--bcc-dx" || option == "--bcc-dy" || option == "--bcc-dz";
       if (!known) { throw std::invalid_argument("Unknown option: " + option); }
       if (++i == argc) { throw std::invalid_argument("Missing value for " + option); }
       const std::string_view value(argv[i]);
@@ -69,6 +71,24 @@ namespace bocp {
         c.threads = number<int>(value, option);
       } else if (option == "--benchmark-repeats") {
         c.benchmark_repeats = number<int>(value, option);
+      } else if (option == "--init") {
+        if (value == "uniform") {
+          c.initialization.method = Initialization::uniform;
+        } else if (value == "bcc") {
+          c.initialization.method = Initialization::bcc;
+        } else {
+          throw std::invalid_argument("--init must be uniform or bcc");
+        }
+      } else if (option == "--min-distance") {
+        c.initialization.min_distance = number<double>(value, option);
+      } else if (option == "--max-tries") {
+        c.initialization.max_tries = number<std::size_t>(value, option);
+      } else if (option == "--bcc-dx") {
+        c.initialization.bcc_offset.x = number<double>(value, option);
+      } else if (option == "--bcc-dy") {
+        c.initialization.bcc_offset.y = number<double>(value, option);
+      } else if (option == "--bcc-dz") {
+        c.initialization.bcc_offset.z = number<double>(value, option);
       } else {
         c.output = std::string(value);
       }
@@ -84,22 +104,35 @@ namespace bocp {
     if (c.particles == 0 || c.particles > static_cast<std::size_t>(INT_MAX / 3)) {
       throw std::invalid_argument("--particles must be between 1 and INT_MAX/3");
     }
-    if (!(c.gamma > 0.0) || !std::isfinite(c.gamma) || !std::isfinite(1.0 / c.gamma)) {
+    if (!(c.gamma > 0.0) || !finite_or_unchecked(c.gamma) || !finite_or_unchecked(1.0 / c.gamma)) {
       throw std::invalid_argument("--gamma must be finite and positive with finite reciprocal");
     }
-    if (!(c.dt > 0.0) || !std::isfinite(c.dt)) { throw std::invalid_argument("--dt must be finite and positive"); }
-    if (!(c.friction >= 0.0) || !std::isfinite(c.friction)) { throw std::invalid_argument("--friction must be finite and nonnegative"); }
+    if (!(c.dt > 0.0) || !finite_or_unchecked(c.dt)) { throw std::invalid_argument("--dt must be finite and positive"); }
+    if (!(c.friction >= 0.0) || !finite_or_unchecked(c.friction)) { throw std::invalid_argument("--friction must be finite and nonnegative"); }
     if (c.sample_every == 0) { throw std::invalid_argument("--sample-every must be positive"); }
     if (c.steps == 0 && !c.benchmark) { throw std::invalid_argument("--steps must be positive"); }
     constexpr auto maximum = std::numeric_limits<std::uint64_t>::max() / 2;
     if (c.equil_steps > maximum || c.steps > maximum || c.steps > maximum - c.equil_steps
-        || !std::isfinite(static_cast<double>(c.equil_steps + c.steps) * c.dt)) {
+        || !finite_or_unchecked(static_cast<double>(c.equil_steps + c.steps) * c.dt)) {
       throw std::invalid_argument("Run length or total time is too large");
     }
     if ((seen.contains("--threads") && c.threads <= 0) || c.benchmark_repeats <= 0) {
       throw std::invalid_argument("Thread and benchmark repeat counts must be positive");
     }
     if (c.output.empty()) { throw std::invalid_argument("--output cannot be empty"); }
+    if (!(c.initialization.min_distance >= 0.0) || !finite_or_unchecked(c.initialization.min_distance)) {
+      throw std::invalid_argument("--min-distance must be finite and nonnegative");
+    }
+    if (c.initialization.max_tries == 0) { throw std::invalid_argument("--max-tries must be positive"); }
+    for (const double d : {c.initialization.bcc_offset.x, c.initialization.bcc_offset.y, c.initialization.bcc_offset.z}) {
+      if (!finite_or_unchecked(d) || d < 0.0 || d >= 1.0) { throw std::invalid_argument("BCC offsets must be in [0,1) cell units"); }
+    }
+    if (c.initialization.method == Initialization::uniform && (seen.contains("--bcc-dx") || seen.contains("--bcc-dy") || seen.contains("--bcc-dz"))) {
+      throw std::invalid_argument("BCC offsets require --init bcc");
+    }
+    if (c.initialization.method == Initialization::bcc && (seen.contains("--min-distance") || seen.contains("--max-tries"))) {
+      throw std::invalid_argument("--min-distance and --max-tries apply only to --init uniform");
+    }
     return c;
   }
 
@@ -119,6 +152,12 @@ Required for simulation:
   --steps S              Production steps (positive integer)
 
 Options:
+  --init MODE            uniform (default) or bcc
+  --min-distance D       Minimum uniform-init separation in r_s (default 0.1; zero disables)
+  --max-tries MAXTRY     Candidate positions per uniform-init ion (default 10000)
+  --bcc-dx DX            BCC cell displacement along x in [0,1) (default 0)
+  --bcc-dy DY            BCC cell displacement along y in [0,1) (default 0)
+  --bcc-dz DZ            BCC cell displacement along z in [0,1) (default 0)
   --friction F           Langevin friction (default 0.09; zero disables it)
   --seed SEED            Unsigned 64-bit seed (default 1)
   --sample-every K        Sample interval within each phase (default 100)

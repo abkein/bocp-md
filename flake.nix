@@ -17,19 +17,23 @@
       system:
       let
         pkgs = import nixpkgs { inherit system; };
-        bocp = pkgs.callPackage ./bocp.nix { };
+        bocp = pkgs.callPackage ./bocp.nix {
+          nativeArch = true;
+          fastMath = true;
+          checkMpiHot = false;
+        };
         treefmtEval = (inputs.treefmt-nix.lib.evalModule pkgs ./treefmt.nix).config.build;
       in
       {
         formatter = treefmtEval.wrapper;
         checks = {
+          default = bocp;
           formatting = treefmtEval.check self;
         };
         packages = {
           inherit bocp;
           default = bocp;
         };
-        checks.default = bocp;
         devShells.default = pkgs.mkShell {
           inputsFrom = [ bocp ];
           packages = [ pkgs.python3 ];

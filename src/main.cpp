@@ -1,12 +1,16 @@
+#include "build_options.hpp"
 #include "config.hpp"
 #include "core.hpp"
 #include "force.hpp"
 
+#include <array>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -18,23 +22,17 @@
 #include <system_error>
 
 namespace {
-  std::string safe_strerror(int errnum) {
+  std::string safe_strerror(const int errnum) {
     return std::generic_category().message(errnum);
   }
 
-  // C++20 ofstream has no exclusive-create mode. Keep C11 "wx" to atomically
-  // refuse existing files, with RAII ownership and checked writes/close.
   class Output {
-    struct FileCloser {
-      // unique_ptr transfers ownership to its deleter; no GSL dependency is needed.
-      void operator()(std::FILE* f) const noexcept(true) { std::fclose(f); }    // NOLINT(cppcoreguidelines-owning-memory)
-    };
-
    public:
-    explicit Output(const bocp::Config& config) :
-        // Ownership transfers directly into the RAII handle.
-        file(std::fopen(config.output.c_str(), config.overwrite ? "w" : "wx")),    // NOLINT(cppcoreguidelines-owning-memory)
-        path(config.output) {
+    explicit Output(const bocp::Config& config) : path(config.output) {
+      if (!config.overwrite && std::filesystem::exists(path)) {
+        throw std::runtime_error("Cannot create " + path + ": file already exists (use --overwrite)");
+      }
+      file.open(path, std::ios::out | std::ios::trunc);
       if (!file) { throw std::runtime_error("Cannot create " + path + ": " + safe_strerror(errno)); }
     }
     ~Output()                        = default;
@@ -43,24 +41,32 @@ namespace {
     Output& operator=(const Output&) = delete;
     Output& operator=(Output&&)      = delete;
     void write(const std::string& text) {
-      if (std::fwrite(text.data(), 1, text.size(), file.get()) != text.size() || std::fflush(file.get()) != 0) {
-        throw std::runtime_error("Failed to write " + path + ": " + safe_strerror(errno));
-      }
+      file << text;
+      file.flush();
+      if (!file) { throw std::runtime_error("Failed to write " + path + ": " + safe_strerror(errno)); }
     }
     void close() {
-      if (std::fclose(file.release()) != 0) { throw std::runtime_error("Failed to close " + path + ": " + safe_strerror(errno)); }
+      file.close();
+      if (!file) { throw std::runtime_error("Failed to close " + path + ": " + safe_strerror(errno)); }
     }
 
    private:
-    std::unique_ptr<std::FILE, FileCloser> file;
+    std::ofstream file;
     std::string path;
   };
 
-  std::string metadata(const bocp::Config& c, int ranks, int threads, std::size_t scratch_bytes) {
+  std::string metadata(const bocp::Config& c, const std::size_t requested_particles, const std::size_t bcc_iterations, const int ranks,
+                       const int threads, const std::size_t scratch_bytes) {
     std::ostringstream out;
     out << std::setprecision(17) << "# bocp_version=0.1.0\n# units=m=q=r_s=1; energy_per_ion; time=tau_0\n"
         << "# model=direct_coulomb+uniform_background; wall=collision_resolved_specular\n"
         << "# initialization_rng=mt19937_64; thermostat_rng=philox4x32-10+box_muller\n"
+        << "# fast_math=" << bocp::fast_math << "\n# check_mpi_hot=" << bocp::check_mpi_hot << '\n'
+        << "# initialization=" << (c.initialization.method == bocp::Initialization::bcc ? "bcc" : "uniform")
+        << "\n# requested_particles=" << requested_particles << "\n# min_distance=" << c.initialization.min_distance
+        << "\n# max_tries=" << c.initialization.max_tries << "\n# bcc_dx=" << c.initialization.bcc_offset.x
+        << "\n# bcc_dy=" << c.initialization.bcc_offset.y << "\n# bcc_dz=" << c.initialization.bcc_offset.z
+        << "\n# bcc_lattice_spacing=" << bocp::bcc_lattice_spacing() << "\n# bcc_iterations=" << bcc_iterations << '\n'
         << "# particles=" << c.particles << "\n# radius=" << std::cbrt(static_cast<double>(c.particles)) << "\n# gamma_target=" << c.gamma
         << "\n# dt=" << c.dt << "\n# friction=" << c.friction << "\n# equil_steps=" << c.equil_steps << "\n# production_steps=" << c.steps
         << "\n# seed=" << c.seed << "\n# sample_every=" << c.sample_every << "\n# mpi_ranks=" << ranks << "\n# omp_threads_per_rank=" << threads
@@ -72,8 +78,10 @@ namespace {
   void sample(Output& output, const bocp::State& state, const double pair_energy, const char* phase, const std::uint64_t step,
               const std::uint64_t phase_step, const double dt, const double elapsed, const double force_seconds) {
     const auto o = bocp::observe(state, pair_energy);
-    for (double const value : {o.temperature, o.kinetic, o.pair, o.background, o.background_self, o.electrostatic, o.total}) {
-      if (!std::isfinite(value)) { throw std::runtime_error("Nonfinite observable"); }
+    if constexpr (!bocp::fast_math) {
+      for (double const value : {o.temperature, o.kinetic, o.pair, o.background, o.background_self, o.electrostatic, o.total}) {
+        if (!bocp::finite_or_unchecked(value)) { throw std::runtime_error("Nonfinite observable"); }
+      }
     }
     std::ostringstream row;
     row << std::setprecision(17) << phase << ',' << step << ',' << phase_step << ',' << static_cast<double>(step) * dt << ',' << o.temperature << ','
@@ -101,21 +109,36 @@ namespace {
     bocp::mpi_check(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(start)");
     const double start = MPI_Wtime();
     bocp::State state(config.particles);
-    const double radius      = std::cbrt(static_cast<double>(config.particles));
-    const double temperature = 1.0 / config.gamma;
-    if (rank == 0) { bocp::initialize(state, radius, temperature, config.seed); }
+    const auto requested_particles = config.particles;
+    const double requested_radius  = std::cbrt(static_cast<double>(requested_particles));
+    const double temperature       = 1.0 / config.gamma;
+    std::array<std::uint64_t, 2> initialization{};
+    if (rank == 0) {
+      const auto report = bocp::initialize(state, requested_radius, temperature, config.seed, config.initialization);
+      initialization    = {state.position.size(), report.bcc_iterations};
+    }
+    bocp::mpi_check(MPI_Bcast(initialization.data(), 2, MPI_UINT64_T, 0, MPI_COMM_WORLD), "MPI_Bcast(initialization count)");
+    config.particles = initialization[0];
+    if (rank != 0 && state.position.size() != config.particles) { state = bocp::State(config.particles); }
+    const double radius = std::cbrt(static_cast<double>(config.particles));
     bocp::mpi_check(MPI_Bcast(state.position.data().data(), static_cast<int>(3 * config.particles), MPI_DOUBLE, 0, MPI_COMM_WORLD),
                     "MPI_Bcast(positions)");
     bocp::mpi_check(MPI_Bcast(state.velocity.data().data(), static_cast<int>(3 * config.particles), MPI_DOUBLE, 0, MPI_COMM_WORLD),
                     "MPI_Bcast(velocities)");
     bocp::ForceCalculator forces(config.particles, MPI_COMM_WORLD, threads);
     if (rank == 0) {
-      output->write(metadata(config, ranks, threads, forces.scratch_bytes()));
+      output->write(metadata(config, requested_particles, initialization[1], ranks, threads, forces.scratch_bytes()));
+      if (config.initialization.method == bocp::Initialization::bcc) {
+        std::cerr << "BCC initialization: requested " << requested_particles << ", actual " << config.particles << " ions after " << initialization[1]
+                  << " spherical cuts\n";
+      }
       std::cerr << "BOCP: " << config.particles << " ions, " << ranks << " ranks x " << threads << " threads; force scratch "
                 << static_cast<double>(forces.scratch_bytes()) / (1024.0 * 1024.0) << " MiB/rank\n";
     }
     double pair_energy = forces.evaluate(state, true);
-    if (!bocp::finite_state(state)) { throw std::runtime_error("Nonfinite initial state"); }
+    if constexpr (!bocp::fast_math) {
+      if (!bocp::finite_state(state)) { throw std::runtime_error("Nonfinite initial state"); }
+    }
 
     if (config.benchmark) {
       if (rank == 0) { output->write("evaluation,seconds,distinct_pairs,pairs_per_second\n"); }
@@ -157,7 +180,9 @@ namespace {
           pair_energy        = forces.evaluate(state, sampled);
           bocp::kick(state, config.dt / 2.0);
           if (equilibrating) { bocp::thermostat(state, temperature, config.friction, config.dt / 2.0, config.seed, 2 * (local_step - 1) + 1); }
-          if (!bocp::finite_state(state)) { throw std::runtime_error("Nonfinite integrated state; reduce timestep"); }
+          if constexpr (!bocp::fast_math) {
+            if (!bocp::finite_state(state)) { throw std::runtime_error("Nonfinite integrated state; reduce timestep"); }
+          }
           ++step;
           if (sampled) { sample_now(name, step, local_step); }
         }

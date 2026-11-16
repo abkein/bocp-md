@@ -17,10 +17,26 @@ $$
 There are no periodic images, Ewald sums, force cutoffs, softened interactions, or speed resets. Every unordered pair is
 evaluated once per force calculation, with equal and opposite contributions.
 
-Positions start uniformly distributed throughout the sphere; velocities start Maxwellian at the requested temperature.
-The code neither removes center-of-mass velocity nor enforces the initial kinetic temperature exactly. Thus temperature
-is calculated using all $3N$ velocity degrees of freedom. Initialization does not impose a minimum pair separation. Very
-close random pairs can require a smaller timestep; no force modification hides this issue.
+Positions use either uniform random placement (`--init uniform`, the default) or a BCC lattice (`--init bcc`);
+velocities start Maxwellian at the requested temperature. The code neither removes center-of-mass velocity nor enforces
+the initial kinetic temperature exactly. Thus temperature is calculated using all $3N$ velocity degrees of freedom.
+Uniform placement rejects candidates closer than `--min-distance` to any previously placed ion (default $0.1r_s$). A
+cell grid searches nearby ions. Each ion gets at most `--max-tries MAXTRY` proposals (default 10,000); failure reports
+the ion and attempt limit and aborts the MPI run. Candidates are sampled uniformly within the sphere. This sequential
+rejection process introduces an initial exclusion correlation; `--min-distance 0` restores independent samples. The
+exclusion affects initialization only, not forces.
+
+BCC uses the nominal spacing $a=(8\pi/3)^{1/3}$, with two ions per conventional cubic cell. At zero displacement, a
+body-center ion lies at the sphere center. `--bcc-dx`, `--bcc-dy`, and `--bcc-dz` specify translations in units of $a$,
+each in $[0,1)$, and default to zero. The two sublattices are $a(\mathbf{k}+\mathbf{d})$ and
+$a(\mathbf{k}+\mathbf{d}+(1/2,1/2,1/2))$ for integer $\mathbf{k}$.
+
+For BCC, `--particles` sets the initial spherical cut radius. The program counts all sites inside that sphere,
+recomputes $R=N^{1/3}$ from the count, and repeats the cut until the count and radius agree. It never rescales the
+lattice or removes individual sites from a shell to force a requested count. Empty cuts, the MPI particle limit, and
+failure to converge within 10,000 cuts produce errors. The final count and radius determine the wall, neutralizing
+background, forces, and energy normalizations on every rank. Output records `requested_particles`, actual `particles`,
+offsets, spacing, and `bcc_iterations`. Changing the displacement can change the final count.
 
 Production uses velocity Verlet: half kick, reflected drift, new forces, half kick. During drift, the line–sphere
 intersection locates the collision and the normal velocity is reversed. The remaining flight is advanced inside the
@@ -71,19 +87,42 @@ path available there. Select its wrapper explicitly if necessary with `-DCMAKE_C
 needed only for the tests; `-DBUILD_TESTING=OFF` builds just the program. Always launch with the MPI installation
 against which the executable was linked. The core requests `MPI_THREAD_FUNNELED`, with all MPI calls on the main thread.
 
-The default build uses portable compiler targets. Set `-DBOCP_NATIVE_ARCH=ON` only when building on a CPU compatible
-with every compute node. This permits additional SIMD instructions; it does not enable fast-math or approximate
-reciprocal square roots. The force kernel permits nontrapping SIMD evaluation and explicitly rejects invalid pairs and
-nonfinite forces before integration continues; floating-point exception traps are not supported.
+Build controls and their `bocp.nix` arguments are:
 
-The Nix compiler wrapper may suppress `-march=native`. For an explicitly local x86-64 development build, invoke the
-build with `env NIX_ENFORCE_NO_NATIVE=0 NIX_ENFORCE_NO_NATIVE_x86_64_unknown_linux_gnu=0 cmake --build ...`. Keep the
-packaged Nix build portable.
+| CMake option         | Nix argument  | Default     | Effect                                               |
+| -------------------- | ------------- | ----------- | ---------------------------------------------------- |
+| `BOCP_NATIVE_ARCH`   | `nativeArch`  | OFF / false | Compile for the build machine with `-march=native`   |
+| `BOCP_FAST`          | `fastMath`    | OFF / false | Enable `-ffast-math` and skip finiteness diagnostics |
+| `BOCP_CHECK_MPI_HOT` | `checkMpiHot` | ON / true   | Check MPI return codes in the per-step force kernel  |
+
+`bocp::fast_math` follows the compiler's `__FAST_MATH__` macro, including compiler flags supplied outside CMake. Fast
+mode changes floating-point semantics and omits NaN/Inf checks, including input finiteness checks; use finite inputs and
+validate accuracy at the chosen timestep. The compiler may reassociate sums, so compensated summation is no longer
+guaranteed in that mode. See the [GCC option description](https://gcc.gnu.org/onlinedocs/gcc/Optimize-Options.html).
+Zero-separation and geometry checks remain. `bocp::check_mpi_hot` controls only MPI return-code handling in the force
+calculation (also when called by a benchmark); the collectives and numerical validity reductions still execute. Startup,
+initialization broadcasts, and benchmark timing collectives always check their MPI return codes. The output records both
+effective flags. Floating-point exception traps are not supported.
+
+For example, a Nix build with all performance options enabled is:
+
+```sh
+nix build --impure --expr '(builtins.getFlake (toString ./.)).packages.x86_64-linux.bocp.override {
+  nativeArch = true; fastMath = true; checkMpiHot = false;
+}'
+```
+
+Native Nix builds unset `NIX_ENFORCE_NO_NATIVE` and its target-qualified variants before configuring and compiling,
+and prefer local builds. The resulting executable requires a CPU compatible with the build host. For a manual native
+CMake build inside `nix develop`, unset those variables in that shell as well. The default package remains portable.
 
 Tests cover independent force and energy references, finite-difference gradients, internal-force cancellation, harmonic
 and Coulomb integration, wall geometry and time reversal, Langevin statistics, initialization statistics, invalid
 inputs, output protection, and agreement across one to three ranks and one to three threads. Runs include partial tiles
 and ranks with no assigned pairs. Test CSV files are retained under the build directory's `test-runs/`.
+`uniform_initialization` checks minimum separation, MAXTRY failure, and 300,000-ion placement. `bcc_convergence`
+checks 26 combinations of count and displacement, including 300,000 ions, against an independent lattice-site count.
+It also verifies unchanged spacing, containment, the displaced central ion, and one-iteration stability of the result.
 
 ## Run a small simulation
 
@@ -104,7 +143,13 @@ OpenMP runtime's thread count. Particle count, coupling, timestep, equilibration
 required for simulations. `bocp --help` lists all options.
 
 The output directory must already exist. Existing output is preserved unless `--overwrite` is explicitly supplied.
+The stream writer checks `std::filesystem::exists()` before opening, so this is not an atomic reservation against a
+second process using the same filename. Use separate output paths for concurrent jobs.
 Errors terminate the MPI job; partial output may remain. The executable does not resume interrupted work.
+
+To initialize a shifted BCC sphere, add `--init bcc --bcc-dx 0.125 --bcc-dy 0.25 --bcc-dz 0.375`.
+The reported actual particle count may differ from `--particles`; minimum-distance and MAXTRY options apply only to
+uniform initialization.
 
 ## Output
 
@@ -164,11 +209,11 @@ Repeat both with `--particles 700000` and new output filenames. Use the layout w
 one rank per NUMA domain as another candidate. Check `--report-bindings` to confirm threads have the intended cores.
 Never carry the Nix tests' shared-memory-only MPI settings into a multi-node job.
 
-Benchmark mode evaluates a fixed, seeded random configuration. It performs one untimed force-and-energy warmup followed
-by force-only evaluations. CSV rows report the maximum elapsed evaluation time across ranks, distinct-pair count, and
-aggregate distinct pairs per second. Timing includes thread-buffer merging, validity checks, background forces, and MPI
-communication, but excludes integration and sampling. Measure a short simulation as well before projecting full run
-cost.
+Benchmark mode evaluates a fixed configuration using the selected initialization. It performs one untimed
+force-and-energy warmup followed by force-only evaluations. CSV rows report the maximum elapsed evaluation time across
+ranks, distinct-pair count, and aggregate distinct pairs per second. Timing includes thread-buffer merging, validity
+checks, background forces, and MPI communication, but excludes integration and sampling. Measure a short simulation as
+well before projecting full run cost.
 
 There are 44,999,850,000 distinct pairs for 300,000 ions and 244,999,650,000 for 700,000 ions, per timestep. Work is
 quadratic, with one new force evaluation per Verlet step after initialization. No cluster throughput is assumed by the

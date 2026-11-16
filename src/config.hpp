@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -12,7 +14,8 @@ namespace bocp {
     int threads{}, benchmark_repeats = 3;
     bool benchmark{}, overwrite{}, help{};
     std::string output = "bocp.csv";
+    InitializationOptions initialization{};
   };
-  Config parse_config(int argc, char** argv);
+  Config parse_config(const int argc, char** argv);
   std::string usage() noexcept(true);
 }    // namespace bocp
