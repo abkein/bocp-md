@@ -1,7 +1,7 @@
 /build/
 /result
 *.csv
-__pycache__/
 .envrc
 .vscode
 .cache
+CMakeUserPresets.json
