@@ -9,7 +9,7 @@ namespace bocp::detail {
   // Philox4x32-10, independently expressed from Salmon et al., SC11:
   // https://www.thesalmons.org/john/random123/papers/random123sc11.pdf
   // A bijection on a 128-bit counter, keyed by the 64-bit simulation seed.
-  inline std::array<std::uint32_t, 4> philox(std::array<std::uint32_t, 4> counter, const std::uint64_t seed) {
+  inline std::array<std::uint32_t, 4> philox(std::array<std::uint32_t, 4> counter, const std::uint64_t seed) noexcept(true) {
     auto key0 = static_cast<std::uint32_t>(seed);
     auto key1 = static_cast<std::uint32_t>(seed >> 32);
     for (int round = 0; round < 10; ++round) {
@@ -23,7 +23,7 @@ namespace bocp::detail {
     return counter;
   }
 
-  inline std::array<double, 4> uniforms(const std::uint64_t seed, const std::uint64_t particle, const std::uint64_t stream) {
+  inline std::array<double, 4> uniforms(const std::uint64_t seed, const std::uint64_t particle, const std::uint64_t stream) noexcept(true) {
     std::array<double, 4> values{};
     // Separate counter fields prevent overlap between particles and OU updates.
     // Allowed particle counts keep 2*particle+1 well below the uint64 limit.

@@ -43,6 +43,8 @@ stdenv.mkDerivation {
     export OMPI_MCA_pml=ob1
   '';
 
+  allowSubstitutes = false;
+
   meta = {
     description = "Direct Coulomb molecular dynamics for a bounded one-component plasma";
     platforms = lib.platforms.linux;

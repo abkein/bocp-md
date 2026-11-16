@@ -10,7 +10,7 @@
 namespace bocp {
 
   void mpi_check(int result, const char* operation);
-  std::pair<std::size_t, std::size_t> tile_coordinates(std::size_t index, std::size_t blocks);
+  std::pair<std::size_t, std::size_t> tile_coordinates(std::size_t index, std::size_t blocks) noexcept(true);
 
   class ForceCalculator {
    public:
@@ -20,7 +20,7 @@ namespace bocp {
     // if requested, and zero otherwise. All ranks must call with the same flag.
     double evaluate(State& state, bool energy);
     [[nodiscard]] double last_seconds() const { return last_seconds_; }
-    [[nodiscard]] std::size_t scratch_bytes() const;
+    [[nodiscard]] std::size_t scratch_bytes() const noexcept(true);
 
    private:
     template <bool Energy>

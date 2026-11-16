@@ -11,27 +11,27 @@
 #include <stdexcept>
 
 namespace bocp {
-  Vec3 Vec3::operator+(const Vec3& b) const {
+  Vec3 Vec3::operator+(const Vec3& b) const noexcept(true) {
     return {.x = x + b.x, .y = y + b.y, .z = z + b.z};
   }
-  Vec3 Vec3::operator-(const Vec3& b) const {
+  Vec3 Vec3::operator-(const Vec3& b) const noexcept(true) {
     return {.x = x - b.x, .y = y - b.y, .z = z - b.z};
   }
-  Vec3 Vec3::operator*(const double a) const {
+  Vec3 Vec3::operator*(const double a) const noexcept(true) {
     return {.x = a * x, .y = a * y, .z = a * z};
   }
-  double dot(const Vec3& a, const Vec3& b) {
+  double dot(const Vec3& a, const Vec3& b) noexcept(true) {
     return a.x * b.x + a.y * b.y + a.z * b.z;
   }
-  double norm(const Vec3& a) {
+  double norm(const Vec3& a) noexcept(true) {
     return std::sqrt(dot(a, a));
   }
 
-  Vectors::Vectors(const std::size_t n) : data_(3 * n) {}
-  Vec3 Vectors::get(const std::size_t i) const {
+  Vectors::Vectors(const std::size_t n) noexcept(true) : data_(3 * n) {}
+  Vec3 Vectors::get(const std::size_t i) const noexcept(true) {
     return {.x = x()[i], .y = y()[i], .z = z()[i]};
   }
-  void Vectors::set(const std::size_t i, const Vec3& v) {
+  void Vectors::set(const std::size_t i, const Vec3& v) noexcept(true) {
     x()[i] = v.x;
     y()[i] = v.y;
     z()[i] = v.z;
@@ -43,7 +43,7 @@ namespace bocp {
     sum                = next;
   }
 
-  void initialize(State& state, const double radius, const double temperature, const std::uint64_t seed) {
+  void initialize(State& state, const double radius, const double temperature, const std::uint64_t seed) noexcept(true) {
     std::mt19937_64 engine(seed);
     std::uniform_real_distribution<double> uniform(-1.0, 1.0);
     std::normal_distribution<double> normal(0.0, std::sqrt(temperature));
@@ -56,11 +56,11 @@ namespace bocp {
   }
 
   namespace {
-    bool finite(const Vec3& v) {
+    bool finite(const Vec3& v) noexcept(false) {
       return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
     }
 
-    Vec3 normal_vector(std::uint64_t seed, std::uint64_t particle, std::uint64_t stream) {
+    Vec3 normal_vector(std::uint64_t seed, std::uint64_t particle, std::uint64_t stream) noexcept(true) {
       const auto u   = detail::uniforms(seed, particle, stream);
       const double a = std::sqrt(-2.0 * std::log(u[0]));
       const double b = 2.0 * std::numbers::pi * u[1];
@@ -70,7 +70,7 @@ namespace bocp {
     }
   }    // namespace
 
-  bool reflected_drift(Vec3& p, Vec3& v, const double radius, const double dt) {
+  bool reflected_drift(Vec3& p, Vec3& v, const double radius, const double dt) noexcept(true) {
     if (!finite(p) || !finite(v) || !(radius > 0.0) || !std::isfinite(radius) || !(dt >= 0.0) || !std::isfinite(dt)) { return false; }
     constexpr double tolerance = 64.0 * std::numeric_limits<double>::epsilon();
     double r                   = norm(p);
@@ -139,7 +139,7 @@ namespace bocp {
     return true;
   }
 
-  void kick(State& state, const double dt) {
+  void kick(State& state, const double dt) noexcept(true) {
     const auto n = static_cast<std::ptrdiff_t>(state.position.size());
 
     #pragma omp parallel for default(none) shared(state) firstprivate(n, dt) schedule(static)
@@ -160,7 +160,7 @@ namespace bocp {
     if (invalid != 0) { throw std::runtime_error("Invalid reflected drift; check initial state or reduce timestep"); }
   }
 
-  void thermostat(State& state, double temperature, double friction, double duration, std::uint64_t seed, std::uint64_t stream) {
+  void thermostat(State& state, double temperature, double friction, double duration, std::uint64_t seed, std::uint64_t stream) noexcept(true) {
     if (friction == 0.0 || duration == 0.0) { return; }
     const double decay = std::exp(-friction * duration);
     const double sigma = std::sqrt(temperature * (-std::expm1(-2.0 * friction * duration)));
@@ -181,7 +181,7 @@ namespace bocp {
     return invalid == 0;
   }
 
-  Observables observe(const State& state, double pair_energy) {
+  Observables observe(const State& state, double pair_energy) noexcept(true) {
     Sum kinetic, radius_squared;
     const auto n = static_cast<double>(state.position.size());
     for (std::size_t i = 0; i < state.position.size(); ++i) {

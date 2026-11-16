@@ -103,7 +103,7 @@ namespace bocp {
     return c;
   }
 
-  std::string usage() {
+  std::string usage() noexcept(true) {
     return R"(Usage:
   bocp --particles N --gamma G --dt DT --equil-steps E --steps S [options]
   bocp --particles N --benchmark [options]

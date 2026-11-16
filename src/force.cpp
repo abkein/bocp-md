@@ -24,7 +24,7 @@ namespace bocp {
     throw std::runtime_error(std::string(operation) + ": " + std::string(message.data(), length));
   }
 
-  std::pair<std::size_t, std::size_t> tile_coordinates(std::size_t index, std::size_t blocks) {
+  std::pair<std::size_t, std::size_t> tile_coordinates(const std::size_t index, const std::size_t blocks) noexcept(true) {
     const auto prefix = [blocks](std::size_t row) {
       return row * (2 * blocks - row + 1) / 2;
     };
@@ -40,7 +40,8 @@ namespace bocp {
     return {low, low + index - prefix(low)};
   }
 
-  ForceCalculator::ForceCalculator(std::size_t n, MPI_Comm communicator, int threads) : n_(n), communicator_(communicator), threads_(threads) {
+  ForceCalculator::ForceCalculator(const std::size_t n, MPI_Comm communicator, const int threads) :
+      n_(n), communicator_(communicator), threads_(threads) {
     if (n == 0 || n > static_cast<std::size_t>(INT_MAX / 3) || threads < 1) { throw std::invalid_argument("Unsupported particle or thread count"); }
     mpi_check(MPI_Comm_rank(communicator_, &rank_), "MPI_Comm_rank");
     mpi_check(MPI_Comm_size(communicator_, &ranks_), "MPI_Comm_size");
@@ -49,7 +50,7 @@ namespace bocp {
     energies_.resize(threads);
   }
 
-  std::size_t ForceCalculator::scratch_bytes() const {
+  std::size_t ForceCalculator::scratch_bytes() const noexcept(true) {
     return 3 * n_ * sizeof(double) * static_cast<std::size_t>(threads_);
   }
 
@@ -163,7 +164,7 @@ namespace bocp {
     return pair_energy;
   }
 
-  double ForceCalculator::evaluate(State& state, bool energy) {
+  double ForceCalculator::evaluate(State& state, const bool energy) {
     if (state.position.size() != n_ || state.velocity.size() != n_ || state.force.size() != n_) {
       throw std::invalid_argument("Force calculator and particle state sizes differ");
     }

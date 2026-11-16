@@ -14,5 +14,5 @@ namespace bocp {
     std::string output = "bocp.csv";
   };
   Config parse_config(int argc, char** argv);
-  std::string usage();
+  std::string usage() noexcept(true);
 }    // namespace bocp

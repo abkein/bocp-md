@@ -27,7 +27,7 @@ namespace {
   class Output {
     struct FileCloser {
       // unique_ptr transfers ownership to its deleter; no GSL dependency is needed.
-      void operator()(std::FILE* f) const noexcept { std::fclose(f); }    // NOLINT(cppcoreguidelines-owning-memory)
+      void operator()(std::FILE* f) const noexcept(true) { std::fclose(f); }    // NOLINT(cppcoreguidelines-owning-memory)
     };
 
    public:
@@ -69,8 +69,8 @@ namespace {
     return out.str();
   }
 
-  void sample(Output& output, const bocp::State& state, double pair_energy, const char* phase, std::uint64_t step, std::uint64_t phase_step,
-              double dt, double elapsed, double force_seconds) {
+  void sample(Output& output, const bocp::State& state, const double pair_energy, const char* phase, const std::uint64_t step,
+              const std::uint64_t phase_step, const double dt, const double elapsed, const double force_seconds) {
     const auto o = bocp::observe(state, pair_energy);
     for (double const value : {o.temperature, o.kinetic, o.pair, o.background, o.background_self, o.electrostatic, o.total}) {
       if (!std::isfinite(value)) { throw std::runtime_error("Nonfinite observable"); }
@@ -82,7 +82,7 @@ namespace {
     output.write(row.str());
   }
 
-  int run(int argc, char** argv, int rank, int ranks) {
+  int run(const int argc, char** argv, const int rank, const int ranks) {
     auto config = bocp::parse_config(argc, argv);
     if (config.help) {
       if (rank == 0) { std::cout << bocp::usage(); }
