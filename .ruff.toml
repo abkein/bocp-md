@@ -1,0 +1,30 @@
+cache-dir      = ".cache/ruff"
+target-version = "py314"
+line-length    = 120
+indent-width   = 4
+
+[analyze]
+  detect-string-imports = true
+
+[format]
+  quote-style               = "double"
+  indent-style              = "space"
+  line-ending               = "lf"
+  nested-string-quote-style = "alternating"
+  docstring-code-format     = true
+  skip-magic-trailing-comma = false
+
+[lint]
+  select = [
+    "E",
+    "F",
+    "UP",
+    "B",
+    "SIM",
+    "I",
+  ]
+  ignore = [
+    "E402",
+    "SIM102",
+    "SIM118",
+  ]

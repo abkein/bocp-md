@@ -1,0 +1,63 @@
+%YAML 1.2
+---
+onlyOneBackUp: 0
+maxNumberOfBackUps: 5
+cycleThroughBackUps: 1
+indentPreamble: 1
+defaultIndent: '  '
+removeTrailingWhitespace:
+  beforeProcessing: 1
+  afterProcessing: 1
+
+dos2unixlinebreaks: 1
+
+modifyLineBreaks:
+  textWrapOptions:
+    columns: 120
+    when: after
+  environments:
+    BeginStartsOnOwnLine: 1
+    BodyStartsOnOwnLine: 1
+    EndStartsOnOwnLine: 1
+    EndFinishesWithLineBreak: 1
+    DBSFinishesWithLineBreak: 0
+    DBSStartsOnOwnLine: -1
+  ifElseFi:
+    IfStartsOnOwnLine: 1
+    BodyStartsOnOwnLine: 1
+    OrStartsOnOwnLine: 1
+    OrFinishesWithLineBreak: 1
+    ElseStartsOnOwnLine: 1
+    ElseFinishesWithLineBreak: 0
+    FiStartsOnOwnLine: 1
+    FiFinishesWithLineBreak: 1
+  optionalArguments:
+    CommaStartsOnOwnLine: -1
+    CommaFinishesWithLineBreak: 0
+  mandatoryArguments:
+    CommaStartsOnOwnLine: -1
+    CommaFinishesWithLineBreak: 0
+  items:
+    ItemStartsOnOwnLine: 1
+    ItemFinishesWithLineBreak: -1
+  verbatim:
+    VerbatimBeginStartsOnOwnLine: 1
+    VerbatimEndFinishesWithLineBreak: 1
+
+fineTuning:
+  lookForAlignDelimsDefaults:
+    delims: 1
+    alignRowsWithoutMaxDelims: 1
+    multiColumnGrouping: 1
+    spacesBeforeAmpersand: 1
+    spacesAfterAmpersand: 1
+    justification: left
+    dontMeasure: 0
+    delimiterJustification: left
+    lookForChildCodeBlocks: 1
+    alignDoubleBackSlash: -1
+    alignFinalDoubleBackSlash: -1
+    alignContentAfterDoubleBackSlash: 0
+    spacesAfterDoubleBackSlash: 1
+    spacesBeforeDoubleBackSlash: 1
+...

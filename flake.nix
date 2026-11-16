@@ -7,7 +7,12 @@
   };
 
   outputs =
-    { nixpkgs, flake-utils, ... }@inputs:
+    {
+      self,
+      nixpkgs,
+      flake-utils,
+      ...
+    }@inputs:
     flake-utils.lib.eachDefaultSystem (
       system:
       let
@@ -17,6 +22,9 @@
       in
       {
         formatter = treefmtEval.wrapper;
+        checks = {
+          formatting = treefmtEval.check self;
+        };
         packages = {
           inherit bocp;
           default = bocp;

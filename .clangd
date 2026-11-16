@@ -1,0 +1,20 @@
+%YAML 1.2
+---
+Diagnostics:
+  ClangTidy:
+    ExperimentalCustomChecks: true
+    FastCheckFilter: Loose
+InlayHints:
+  Enabled: true
+  BlockEnd: false
+  Designators: true
+  ParameterNames: false
+  DeducedTypes: false
+  DefaultArguments: true
+  TypeNameLimit: 24
+Hover:
+  ShowAKA: true
+  MacroContentsLimit: 0
+Documentation:
+  CommentFormat: Markdown
+...

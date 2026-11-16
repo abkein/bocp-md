@@ -43,9 +43,9 @@ namespace bocp {
         c.overwrite = true;
         continue;
       }
-      const bool known = option == "--particles" || option == "--gamma" || option == "--dt" || option == "--equil-steps" || option == "--steps" ||
-          option == "--seed" || option == "--friction" || option == "--sample-every" || option == "--output" || option == "--threads" ||
-          option == "--benchmark-repeats";
+      const bool known = option == "--particles" || option == "--gamma" || option == "--dt" || option == "--equil-steps" || option == "--steps"
+                      || option == "--seed" || option == "--friction" || option == "--sample-every" || option == "--output" || option == "--threads"
+                      || option == "--benchmark-repeats";
       if (!known) { throw std::invalid_argument("Unknown option: " + option); }
       if (++i == argc) { throw std::invalid_argument("Missing value for " + option); }
       const std::string_view value(argv[i]);
@@ -92,8 +92,8 @@ namespace bocp {
     if (c.sample_every == 0) { throw std::invalid_argument("--sample-every must be positive"); }
     if (c.steps == 0 && !c.benchmark) { throw std::invalid_argument("--steps must be positive"); }
     constexpr auto maximum = std::numeric_limits<std::uint64_t>::max() / 2;
-    if (c.equil_steps > maximum || c.steps > maximum || c.steps > maximum - c.equil_steps ||
-        !std::isfinite(static_cast<double>(c.equil_steps + c.steps) * c.dt)) {
+    if (c.equil_steps > maximum || c.steps > maximum || c.steps > maximum - c.equil_steps
+        || !std::isfinite(static_cast<double>(c.equil_steps + c.steps) * c.dt)) {
       throw std::invalid_argument("Run length or total time is too large");
     }
     if ((seen.contains("--threads") && c.threads <= 0) || c.benchmark_repeats <= 0) {

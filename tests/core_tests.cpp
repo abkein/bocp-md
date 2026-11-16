@@ -161,8 +161,8 @@ namespace {
     // https://github.com/DEShawResearch/random123/blob/main/tests/kat_vectors
     require(bocp::detail::philox({0, 0, 0, 0}, 0) == std::array<std::uint32_t, 4>{0x6627e8d5, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8},
             "Philox zero known-answer vector");
-    require(bocp::detail::philox({0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff}, UINT64_MAX) ==
-                std::array<std::uint32_t, 4>{0x408f276d, 0x41c83b0e, 0xa20bc7c6, 0x6d5451fd},
+    require(bocp::detail::philox({0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff}, UINT64_MAX)
+                == std::array<std::uint32_t, 4>{0x408f276d, 0x41c83b0e, 0xa20bc7c6, 0x6d5451fd},
             "Philox all-ones known-answer vector");
     constexpr std::size_t count  = 80000;
     constexpr double temperature = 0.4, friction = 1.7, duration = 0.3;

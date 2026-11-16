@@ -1,3 +1,4 @@
+%YAML 1.2
 ---
 Language:                             Cpp
 BasedOnStyle:                         LLVM
@@ -7,17 +8,18 @@ AlignConsecutiveAssignments:
   AcrossEmptyLines:          false
   AcrossComments:            false
   AlignCompound:             true
-AlignConsecutiveDeclarations:         false
-AlignOperands:                        false
+AlignConsecutiveDeclarations:         None
+AlignOperands:                        AlignAfterOperator
 AlignEscapedNewlines:                 Left
 AlignTrailingComments:                true
-AllowShortBlocksOnASingleLine:        true
+AllowShortBlocksOnASingleLine:        Always
 AlwaysBreakTemplateDeclarations:      Yes
 IndentPPDirectives:                   Leave
 AllowShortFunctionsOnASingleLine:     Inline
 AllowShortIfStatementsOnASingleLine:  WithoutElse
 AllowShortLambdasOnASingleLine:       None
 AllowShortLoopsOnASingleLine:         true
+BreakBeforeBinaryOperators:           NonAssignment
 BreakBeforeBraces:                    Custom
 BreakConstructorInitializers:         AfterColon
 BreakInheritanceList:                 AfterColon
@@ -27,11 +29,11 @@ IndentWidth:                          2
 NamespaceIndentation:                 All
 ObjCBlockIndentWidth:                 2
 PenaltyBreakAssignment:               4
-ReflowComments:                       false
+ReflowComments:                       Never
 SpaceAfterCStyleCast:                 true
 SpacesBeforeTrailingComments:         4
 SpacesInContainerLiterals:            false
-Standard:                             c++20
+Standard:                             Latest
 TabWidth:                             2
 PointerAlignment:                     Left
 UseTab:                               Never
