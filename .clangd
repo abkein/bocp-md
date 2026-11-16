@@ -2,8 +2,7 @@
 ---
 Diagnostics:
   ClangTidy:
-    ExperimentalCustomChecks: true
-    FastCheckFilter: Loose
+    FastCheckFilter: None
 InlayHints:
   Enabled: true
   BlockEnd: false

@@ -1,6 +1,6 @@
 # BOCP molecular dynamics
 
-C++20 molecular dynamics for ions in a reflecting sphere with a uniform neutralizing background, based on the BOCP model
+C++23 molecular dynamics for ions in a reflecting sphere with a uniform neutralizing background, based on the BOCP model
 in [bocp.tex](bocp.tex). MPI distributes exact Coulomb pair evaluations across nodes; OpenMP distributes them across
 threads. This version writes scalar diagnostics and supports force benchmarks. It does not write restart checkpoints or
 trajectories.
@@ -11,7 +11,7 @@ All quantities use the article's Coulomb units: ion mass, charge, and ion-sphere
 have radius $R = N^{1/3}$, and the target temperature is $T = 1/\Gamma$. Forces are
 
 $$
-\mathbf{F}_i = \sum_{j != i} \frac{\mathbf{r}_i - \mathbf{r}_j}{\left|\mathbf{r}_i - \mathbf{r}_j\right|^3} - \mathbf{r}_i.
+\mathbf{F}_i = \sum_{j \ne i} \frac{\mathbf{r}_i - \mathbf{r}_j}{\left|\mathbf{r}_i - \mathbf{r}_j\right|^3} - \mathbf{r}_i.
 $$
 
 There are no periodic images, Ewald sums, force cutoffs, softened interactions, or speed resets. Every unordered pair is
@@ -19,7 +19,7 @@ evaluated once per force calculation, with equal and opposite contributions.
 
 Positions start uniformly distributed throughout the sphere; velocities start Maxwellian at the requested temperature.
 The code neither removes center-of-mass velocity nor enforces the initial kinetic temperature exactly. Thus temperature
-is calculated using all `3N` velocity degrees of freedom. Initialization does not impose a minimum pair separation. Very
+is calculated using all $3N$ velocity degrees of freedom. Initialization does not impose a minimum pair separation. Very
 close random pairs can require a smaller timestep; no force modification hides this issue.
 
 Production uses velocity Verlet: half kick, reflected drift, new forces, half kick. During drift, the line–sphere
@@ -31,14 +31,14 @@ excursions are projected back onto the boundary; a materially invalid state term
 For equilibration, two exact Ornstein–Uhlenbeck velocity updates surround each Verlet step. Noise uses
 [Philox4x32-10](https://www.thesalmons.org/john/random123/papers/random123sc11.pdf) with counters containing particle
 and update indices, followed by the Box–Muller transform. The generator is checked against published Random123 test
-vectors. For update duration `h = dt/2`, each velocity component becomes
+vectors. For update duration $h = dt/2$, each velocity component becomes
 
 ```text
 v <- exp(-friction*h)*v + sqrt(T*(-expm1(-2*friction*h)))*normal(0,1).
 ```
 
 The thermostat is disabled at the production boundary, without velocity rescaling. Production temperature can differ
-from `1/Gamma`, especially after insufficient equilibration. Finite-step energy error remains and must be checked by
+from $1/\Gamma$, especially after insufficient equilibration. Finite-step energy error remains and must be checked by
 timestep refinement. Smooth, collision-free trajectories are second order; hard-wall encounters need separate
 convergence checks.
 
@@ -114,13 +114,13 @@ elapsed time. Data rows contain:
 | Column                                | Definition                                                                   |
 | ------------------------------------- | ---------------------------------------------------------------------------- |
 | `phase`, `step`, `phase_step`, `time` | Phase name, global step, step within phase, and global time                  |
-| `temperature`                         | `2K/(3N)`                                                                    |
-| `kinetic_per_ion`                     | `K/N`                                                                        |
-| `pair_per_ion`                        | `u_p = sum(i<j) 1/r_ij / N`                                                  |
-| `background_per_ion`                  | `u_b = sum(r_i^2)/(2N) - 3*N^(2/3)/2`                                        |
-| `background_self_per_ion`             | `u_c = 3*N^(2/3)/5`                                                          |
-| `electrostatic_per_ion`               | `u_p + u_b + u_c`                                                            |
-| `total_per_ion`                       | `K/N + u_p + u_b + u_c`                                                      |
+| `temperature`                         | $2K/(3N)$                                                                    |
+| `kinetic_per_ion`                     | $K/N$                                                                        |
+| `pair_per_ion`                        | $u_p = \dfrac{1}{N}\sum_{i<j} \dfrac{1}{\mathbf{r}_{ij}}$                    |
+| `background_per_ion`                  | $u_b = \dfrac{1}{2N}\sum_i^N\mathbf{r}_i^2 - \dfrac{3}{2}N^{2/3}$            |
+| `background_self_per_ion`             | $u_c = \dfrac{3}{5}N^{2/3}$                                                  |
+| `electrostatic_per_ion`               | $u_p + u_b + u_c$                                                            |
+| `total_per_ion`                       | $K/N + u_p + u_b + u_c$                                                      |
 | `elapsed_seconds`                     | Wall time since initialization began                                         |
 | `force_seconds`                       | Rank-zero elapsed time for the latest force evaluation, including reductions |
 
@@ -129,8 +129,9 @@ appears twice, with identical physical state. Filter for `phase == production` w
 energy is accumulated during the existing force evaluation, so sampling does not require another pair pass. Scalar
 energy reductions use compensated accumulation between SIMD rows, threads, and MPI ranks.
 
-The excess energies from the article can be reconstructed as `u_p_ex = u_p-u_c` and `u_b_ex = u_b+2*u_c`. Pressure,
-radial profiles, uncertainty estimates, and finite-size extrapolation are outside this minimal version.
+The excess energies from the article can be reconstructed as $u_{p\mathrm{ex}} = u_p-u_c$ and
+$u_{b\mathrm{ex}} = u_b+2u_c$. Pressure, radial profiles, uncertainty estimates, and finite-size extrapolation are
+outside this minimal version.
 
 ## Four-node benchmarks
 

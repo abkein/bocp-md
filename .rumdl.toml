@@ -107,7 +107,7 @@
 [MD060]  # table-format, table-cell-alignment, table-column-style
   enabled             = true
   style               = "aligned"
-  max-width           = 150
+  max-width           = 0
   column-align        = "left"
   column-align-header = "left"
   column-align-body   = "left"
