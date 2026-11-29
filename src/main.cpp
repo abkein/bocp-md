@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include "core.hpp"
 #include "force.hpp"
+#include "pressure.hpp"
 
 #include <array>
 #include <cerrno>
@@ -16,10 +17,12 @@
 #include <memory>
 #include <mpi.h>
 #include <omp.h>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 
 namespace {
   std::string safe_strerror(const int errnum) {
@@ -28,10 +31,13 @@ namespace {
 
   class Output {
    public:
-    explicit Output(const bocp::Config& config) : path(config.output) {
-      if (!config.overwrite && std::filesystem::exists(path)) {
-        throw std::runtime_error("Cannot create " + path + ": file already exists (use --overwrite)");
+    static void check_path(const std::string& filename, const bool overwrite) {
+      if (!overwrite && std::filesystem::exists(filename)) {
+        throw std::runtime_error("Cannot create " + filename + ": file already exists (use --overwrite)");
       }
+    }
+    Output(std::string filename, const bool overwrite) : path(std::move(filename)) {
+      check_path(path, overwrite);
       file.open(path, std::ios::out | std::ios::trunc);
       if (!file) { throw std::runtime_error("Cannot create " + path + ": " + safe_strerror(errno)); }
     }
@@ -56,7 +62,7 @@ namespace {
   };
 
   std::string metadata(const bocp::Config& c, const std::size_t requested_particles, const std::size_t bcc_iterations, const int ranks,
-                       const int threads, const std::size_t scratch_bytes) {
+                       const int threads, const std::size_t scratch_bytes, const std::span<const bocp::PressureSphere> spheres) {
     std::ostringstream out;
     out << std::setprecision(17) << "# bocp_version=0.1.0\n# units=m=q=r_s=1; energy_per_ion; time=tau_0\n"
         << "# model=direct_coulomb+uniform_background; wall=collision_resolved_specular\n"
@@ -72,6 +78,13 @@ namespace {
         << "\n# seed=" << c.seed << "\n# sample_every=" << c.sample_every << "\n# mpi_ranks=" << ranks << "\n# omp_threads_per_rank=" << threads
         << "\n# force_tile_size=" << bocp::ForceCalculator::tile_size << "\n# scratch_bytes_per_rank=" << scratch_bytes
         << "\n# particle_state_bytes_per_rank=" << 9 * c.particles * sizeof(double) << "\n# benchmark=" << (c.benchmark ? "true" : "false") << '\n';
+    out << "# pressure_spheres=" << spheres.size() << "\n# pressure_radii_over_R=";
+    for (std::size_t s = 0; s < spheres.size(); ++s) {
+      if (s > 0) { out << ','; }
+      out << spheres[s].radius_fraction;
+    }
+    out << "\n# pressure_output=" << c.pressure_output << "\n# pressure_phase=production"
+        << "\n# pressure_units=epsilon/r_s^3; kinetic=local; pairs=both_inside; boundary=inclusive\n";
     return out.str();
   }
 
@@ -104,8 +117,13 @@ namespace {
     bocp::mpi_check(MPI_Allreduce(&threads, &max_threads, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD), "MPI_Allreduce(thread count)");
     if (min_threads != max_threads) { throw std::runtime_error("Use the same OpenMP thread count on every rank"); }
     // Open output before allocating large state or starting expensive work.
-    std::unique_ptr<Output> output;
-    if (rank == 0) { output = std::make_unique<Output>(config); }
+    std::unique_ptr<Output> output, pressure_output;
+    if (rank == 0) {
+      // Check both existing paths before opening either one.
+      Output::check_path(config.output, config.overwrite);
+      if (config.pressure_spheres > 0) { Output::check_path(config.pressure_output, config.overwrite); }
+      output = std::make_unique<Output>(config.output, config.overwrite);
+    }
     bocp::mpi_check(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(start)");
     const double start = MPI_Wtime();
     bocp::State state(config.particles);
@@ -125,9 +143,9 @@ namespace {
                     "MPI_Bcast(positions)");
     bocp::mpi_check(MPI_Bcast(state.velocity.data().data(), static_cast<int>(3 * config.particles), MPI_DOUBLE, 0, MPI_COMM_WORLD),
                     "MPI_Bcast(velocities)");
-    bocp::ForceCalculator forces(config.particles, MPI_COMM_WORLD, threads);
+    bocp::ForceCalculator forces(config.particles, MPI_COMM_WORLD, threads, config.pressure_spheres);
     if (rank == 0) {
-      output->write(metadata(config, requested_particles, initialization[1], ranks, threads, forces.scratch_bytes()));
+      output->write(metadata(config, requested_particles, initialization[1], ranks, threads, forces.scratch_bytes(), forces.pressure_spheres()));
       if (config.initialization.method == bocp::Initialization::bcc) {
         std::cerr << "BCC initialization: requested " << requested_particles << ", actual " << config.particles << " ions after " << initialization[1]
                   << " spherical cuts\n";
@@ -135,7 +153,7 @@ namespace {
       std::cerr << "BOCP: " << config.particles << " ions, " << ranks << " ranks x " << threads << " threads; force scratch "
                 << static_cast<double>(forces.scratch_bytes()) / (1024.0 * 1024.0) << " MiB/rank\n";
     }
-    double pair_energy = forces.evaluate(state, true);
+    double pair_energy = forces.evaluate(state, true, config.equil_steps == 0);
     if constexpr (!bocp::fast_math) {
       if (!bocp::finite_state(state)) { throw std::runtime_error("Nonfinite initial state"); }
     }
@@ -162,8 +180,18 @@ namespace {
                       "pair_per_ion,background_per_ion,background_self_per_ion,electrostatic_per_ion,"
                       "total_per_ion,elapsed_seconds,force_seconds\n");
       }
-      const auto sample_now = [&](const char* phase, std::uint64_t step, std::uint64_t phase_step) {
-        if (rank == 0) { sample(*output, state, pair_energy, phase, step, phase_step, config.dt, MPI_Wtime() - start, forces.last_seconds()); }
+      const auto sample_now = [&](const char* phase, const std::uint64_t step, const std::uint64_t phase_step) {
+        if (rank == 0) {
+          sample(*output, state, pair_energy, phase, step, phase_step, config.dt, MPI_Wtime() - start, forces.last_seconds());
+          if (pressure_output) {
+            const auto pressures = bocp::sphere_pressures(state, forces.pressure_spheres(), forces.pressure_pair_energies());
+            std::ostringstream row;
+            row << std::setprecision(17) << step;
+            for (const double pressure : pressures) { row << ',' << pressure; }
+            row << '\n';
+            pressure_output->write(row.str());
+          }
+        }
       };
       std::uint64_t step = 0;
       for (int phase = 0; phase < 2; ++phase) {
@@ -171,13 +199,26 @@ namespace {
         const auto length        = equilibrating ? config.equil_steps : config.steps;
         if (equilibrating && length == 0) { continue; }
         const char* name = equilibrating ? "equilibration" : "production";
+        if (!equilibrating && config.pressure_spheres > 0) {
+          if (rank == 0) {
+            pressure_output = std::make_unique<Output>(config.pressure_output, config.overwrite);
+            std::ostringstream header;
+            header << "step";
+            for (std::size_t s = 0; s < config.pressure_spheres; ++s) { header << ",p" << s; }
+            header << '\n';
+            pressure_output->write(header.str());
+          }
+          // No pressure sums were collected during equilibration. Refresh them
+          // now for the initial production sample, without advancing the state.
+          if (config.equil_steps > 0) { pair_energy = forces.evaluate(state, true); }
+        }
         sample_now(name, step, 0);
         for (std::uint64_t local_step = 1; local_step <= length; ++local_step) {
           if (equilibrating) { bocp::thermostat(state, temperature, config.friction, config.dt / 2.0, config.seed, 2 * (local_step - 1)); }
           bocp::kick(state, config.dt / 2.0);
           bocp::drift(state, radius, config.dt);
           const bool sampled = local_step % config.sample_every == 0 || local_step == length;
-          pair_energy        = forces.evaluate(state, sampled);
+          pair_energy        = forces.evaluate(state, sampled, !equilibrating);
           bocp::kick(state, config.dt / 2.0);
           if (equilibrating) { bocp::thermostat(state, temperature, config.friction, config.dt / 2.0, config.seed, 2 * (local_step - 1) + 1); }
           if constexpr (!bocp::fast_math) {
@@ -195,7 +236,9 @@ namespace {
       footer << std::setprecision(17) << "# elapsed_seconds=" << MPI_Wtime() - start << '\n';
       output->write(footer.str());
       output->close();
+      if (pressure_output) { pressure_output->close(); }
       std::cerr << "Output: " << config.output << '\n';
+      if (pressure_output) { std::cerr << "Pressure output: " << config.pressure_output << '\n'; }
     }
     return 0;
   }

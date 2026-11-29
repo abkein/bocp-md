@@ -17,6 +17,7 @@
       system:
       let
         pkgs = import nixpkgs { inherit system; };
+        lib = pkgs.lib;
         bocp = pkgs.callPackage ./bocp.nix {
           nativeArch = true;
           fastMath = true;
@@ -37,6 +38,14 @@
         devShells.default = pkgs.mkShell {
           inputsFrom = [ bocp ];
           packages = [ pkgs.python3 ];
+          NIX_ENFORCE_NO_NATIVE = false;
+          preConfigure = ''
+            # cc-wrapper can use both the generic and target-qualified variables.
+            for variable in $(compgen -v NIX_ENFORCE_NO_NATIVE); do
+              unset "$variable"
+            done
+          '';
+          preferLocalBuild = true;
         };
       }
     );

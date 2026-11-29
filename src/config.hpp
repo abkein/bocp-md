@@ -13,7 +13,9 @@ namespace bocp {
     std::uint64_t equil_steps{}, steps{}, seed = 1, sample_every = 100;
     int threads{}, benchmark_repeats = 3;
     bool benchmark{}, overwrite{}, help{};
-    std::string output = "bocp.csv";
+    std::string output           = "bocp.csv";
+    std::size_t pressure_spheres = 1;
+    std::string pressure_output;
     InitializationOptions initialization{};
   };
   Config parse_config(const int argc, char** argv);

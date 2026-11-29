@@ -27,7 +27,7 @@ if(BOCP_FAST)
   target_compile_options(bocp_build_options INTERFACE -ffast-math -fno-semantic-interposition)
 endif()
 
-add_library(bocp_core src/core.cpp src/config.cpp src/initialization.cpp)
+add_library(bocp_core src/core.cpp src/config.cpp src/initialization.cpp src/pressure.cpp)
 target_link_libraries(bocp_core PUBLIC OpenMP::OpenMP_CXX bocp_build_options)
 add_library(bocp_force src/force.cpp)
 target_link_libraries(bocp_force PUBLIC bocp_core MPI::MPI_CXX)
@@ -56,10 +56,16 @@ if(BUILD_TESTING)
   set_tests_properties(uniform_initialization bcc_convergence PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1" TIMEOUT 90)
   add_executable(mpi_tests tests/mpi_tests.cpp)
   target_link_libraries(mpi_tests PRIVATE bocp_force)
+  add_executable(pressure_tests tests/pressure_tests.cpp)
+  target_link_libraries(pressure_tests PRIVATE bocp_force)
   foreach(ranks 1 2 3)
     add_test(NAME forces_mpi_${ranks} COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG}
       ${ranks} ${MPIEXEC_PREFLAGS} $<TARGET_FILE:mpi_tests> ${MPIEXEC_POSTFLAGS})
     set_tests_properties(forces_mpi_${ranks} PROPERTIES TIMEOUT 90 PROCESSORS ${ranks}
+      ENVIRONMENT "OMP_NUM_THREADS=2;OMPI_MCA_rmaps_base_oversubscribe=1;PRTE_MCA_rmaps_default_mapping_policy=:oversubscribe")
+    add_test(NAME pressure_mpi_${ranks} COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG}
+      ${ranks} ${MPIEXEC_PREFLAGS} $<TARGET_FILE:pressure_tests> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(pressure_mpi_${ranks} PROPERTIES TIMEOUT 90 PROCESSORS ${ranks}
       ENVIRONMENT "OMP_NUM_THREADS=2;OMPI_MCA_rmaps_base_oversubscribe=1;PRTE_MCA_rmaps_default_mapping_policy=:oversubscribe")
   endforeach()
   add_test(NAME cli_and_parallel_runs COMMAND ${Python3_EXECUTABLE}

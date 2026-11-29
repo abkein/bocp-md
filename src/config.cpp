@@ -6,6 +6,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -47,7 +48,8 @@ namespace bocp {
       const bool known = option == "--particles" || option == "--gamma" || option == "--dt" || option == "--equil-steps" || option == "--steps"
                       || option == "--seed" || option == "--friction" || option == "--sample-every" || option == "--output" || option == "--threads"
                       || option == "--benchmark-repeats" || option == "--init" || option == "--min-distance" || option == "--max-tries"
-                      || option == "--bcc-dx" || option == "--bcc-dy" || option == "--bcc-dz";
+                      || option == "--bcc-dx" || option == "--bcc-dy" || option == "--bcc-dz" || option == "--pressure-spheres"
+                      || option == "--pressure-output";
       if (!known) { throw std::invalid_argument("Unknown option: " + option); }
       if (++i == argc) { throw std::invalid_argument("Missing value for " + option); }
       const std::string_view value(argv[i]);
@@ -89,6 +91,10 @@ namespace bocp {
         c.initialization.bcc_offset.y = number<double>(value, option);
       } else if (option == "--bcc-dz") {
         c.initialization.bcc_offset.z = number<double>(value, option);
+      } else if (option == "--pressure-spheres") {
+        c.pressure_spheres = number<std::size_t>(value, option);
+      } else if (option == "--pressure-output") {
+        c.pressure_output = std::string(value);
       } else {
         c.output = std::string(value);
       }
@@ -120,6 +126,27 @@ namespace bocp {
       throw std::invalid_argument("Thread and benchmark repeat counts must be positive");
     }
     if (c.output.empty()) { throw std::invalid_argument("--output cannot be empty"); }
+    if (c.pressure_spheres > static_cast<std::size_t>(INT_MAX)) { throw std::invalid_argument("--pressure-spheres must be between 0 and INT_MAX"); }
+    if (c.benchmark) {
+      if (seen.contains("--pressure-spheres") || seen.contains("--pressure-output")) {
+        throw std::invalid_argument("Pressure output is available only for simulation runs");
+      }
+      c.pressure_spheres = 0;
+    }
+    if (seen.contains("--pressure-output") && (c.pressure_output.empty() || c.pressure_spheres == 0)) {
+      throw std::invalid_argument("--pressure-output requires a nonempty path and positive --pressure-spheres");
+    }
+    if (c.pressure_spheres > 0 && c.pressure_output.empty()) {
+      const std::filesystem::path main_path(c.output);
+      const auto extension = main_path.has_extension() ? main_path.extension().string() : ".csv";
+      c.pressure_output    = (main_path.parent_path() / (main_path.stem().string() + "-pressure" + extension)).string();
+    }
+    if (c.pressure_spheres > 0
+        && (std::filesystem::weakly_canonical(c.output) == std::filesystem::weakly_canonical(c.pressure_output)
+            || (std::filesystem::exists(c.output) && std::filesystem::exists(c.pressure_output)
+                && std::filesystem::equivalent(c.output, c.pressure_output)))) {
+      throw std::invalid_argument("Main and pressure output paths must be different files");
+    }
     if (!(c.initialization.min_distance >= 0.0) || !finite_or_unchecked(c.initialization.min_distance)) {
       throw std::invalid_argument("--min-distance must be finite and nonnegative");
     }
@@ -163,6 +190,8 @@ Options:
   --sample-every K        Sample interval within each phase (default 100)
   --threads T            OpenMP threads per rank (default OMP_NUM_THREADS/runtime)
   --output PATH          CSV output (default bocp.csv)
+  --pressure-spheres S   Equally spaced radii R, (S-1)R/S, ..., R/S (default 1; 0 disables)
+  --pressure-output PATH Pressure CSV (default <output stem>-pressure<extension>)
   --overwrite            Explicitly permit replacement of existing output
   --benchmark            Time force evaluations of a fixed random configuration
   --benchmark-repeats K  Timed evaluations, after one warmup (default 3)

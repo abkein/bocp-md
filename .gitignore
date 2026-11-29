@@ -1,8 +1,10 @@
-/build/
-/result
-*.csv
-.envrc
 .vscode
 .cache
+build
+result
+out
+
+.envrc
+
 CMakeUserPresets.json
 AGENTS.md

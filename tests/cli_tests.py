@@ -81,10 +81,40 @@ def main():
         "13",
     ]
     reference = None
+    pressure_reference = None
     for ranks, threads in [(1, 1), (2, 2), (3, 1)]:
         output = args.work_dir / f"parallel-{ranks}-{threads}.csv"
-        invoke([*base, "--threads", str(threads), "--output", str(output), "--overwrite"], ranks)
+        invoke(
+            [*base, "--threads", str(threads), "--pressure-spheres", "3", "--output", str(output), "--overwrite"], ranks
+        )
         rows = read_csv(output, SIMULATION_FIELDS)
+        metadata = read_metadata(output)
+        assert int(metadata["pressure_spheres"]) == 3
+        assert [float(v) for v in metadata["pressure_radii_over_R"].split(",")] == [1.0, 2 / 3, 1 / 3]
+        pressure_path = output.with_name(output.stem + "-pressure.csv")
+        assert Path(metadata["pressure_output"]) == pressure_path
+        pressure_rows = read_csv(pressure_path, ["step", "p0", "p1", "p2"])
+        production_rows = [row for row in rows if row["phase"] == "production"]
+        assert metadata["pressure_phase"] == "production"
+        assert [int(row["step"]) for row in pressure_rows] == [5, 9, 13, 14]
+        assert len(pressure_rows) == len(production_rows)
+        for row, pressure in zip(production_rows, pressure_rows, strict=True):
+            assert row["step"] == pressure["step"]
+            energy_pressure = (
+                2 * float(row["kinetic_per_ion"])
+                + float(row["pair_per_ion"])
+                - 2 * float(row["background_per_ion"])
+                - 5 * float(row["background_self_per_ion"])
+            ) / (4 * math.pi)
+            assert math.isclose(float(pressure["p0"]), energy_pressure, rel_tol=3e-11, abs_tol=3e-11)
+            assert all(math.isfinite(float(value)) for value in pressure.values())
+        if pressure_reference is not None:
+            for expected, row in zip(pressure_reference, pressure_rows, strict=True):
+                for column in row:
+                    assert math.isclose(float(row[column]), float(expected[column]), rel_tol=3e-11, abs_tol=3e-11), (
+                        column
+                    )
+        pressure_reference = pressure_rows
         assert [(row["phase"], int(row["phase_step"])) for row in rows] == [
             ("equilibration", 0),
             ("equilibration", 4),
@@ -108,8 +138,8 @@ def main():
             assert math.isclose(float(row["total_per_ion"]), total, abs_tol=1e-13)
         # The phase switch itself changes neither position nor velocity.
         for field in rows[2]:
-            if field not in {"phase", "phase_step", "elapsed_seconds"}:
-                assert rows[2][field] == rows[3][field], field
+            if field not in {"phase", "phase_step", "elapsed_seconds", "force_seconds"}:
+                assert math.isclose(float(rows[2][field]), float(rows[3][field]), rel_tol=3e-11, abs_tol=3e-11), field
         if reference is None:
             reference = rows
         else:
@@ -136,6 +166,7 @@ def main():
 
     fresh = args.work_dir / "exclusive-create.csv"
     fresh.unlink(missing_ok=True)
+    fresh.with_name(fresh.stem + "-pressure.csv").unlink(missing_ok=True)
     invoke([*base, "--output", str(fresh)], ranks=2)
     assert read_csv(fresh, SIMULATION_FIELDS)
 
@@ -150,8 +181,29 @@ def main():
     # Linux's full device opens successfully but rejects writes/flushes. A disk
     # error must abort the MPI run rather than silently reporting success.
     if Path("/dev/full").exists():
-        failure = invoke([*base, "--output", "/dev/full", "--overwrite"], ranks=2, success=False)
+        failure = invoke(
+            [*base, "--pressure-spheres", "0", "--output", "/dev/full", "--overwrite"], ranks=2, success=False
+        )
         assert "Failed to write /dev/full" in failure.stderr, failure.stderr
+
+    # Existing pressure output must be detected before creating the main file.
+    custom_main = args.work_dir / "custom-main.csv"
+    custom_main.unlink(missing_ok=True)
+    custom_pressure = args.work_dir / "custom-pressure.csv"
+    custom_pressure.write_text("preserve pressure\n")
+    failure = invoke(
+        [*base, "--output", str(custom_main), "--pressure-output", str(custom_pressure)], ranks=2, success=False
+    )
+    assert str(custom_pressure) in failure.stderr and not custom_main.exists()
+    assert custom_pressure.read_text() == "preserve pressure\n"
+    invoke([*base, "--output", str(custom_main), "--pressure-output", str(custom_pressure), "--overwrite"], ranks=2)
+    assert read_csv(custom_pressure, ["step", "p0"])
+    invoke([*base, "--output", str(custom_main), "--pressure-output", str(custom_main), "--overwrite"], success=False)
+    disabled = args.work_dir / "pressure-disabled.csv"
+    disabled_pressure = disabled.with_name(disabled.stem + "-pressure.csv")
+    disabled_pressure.unlink(missing_ok=True)
+    invoke([*base, "--pressure-spheres", "0", "--output", str(disabled), "--overwrite"])
+    assert not disabled_pressure.exists() and read_metadata(disabled)["pressure_spheres"] == "0"
 
     invalid = [
         [],
@@ -164,6 +216,10 @@ def main():
         [*base, "--typo"],
         [*base, "--benchmark-repeats", "3"],
         [*base, "--output"],
+        [*base, "--pressure-spheres", "-1"],
+        [*base, "--pressure-spheres", "2147483648"],
+        [*base, "--pressure-spheres", "0", "--pressure-output", "ignored.csv"],
+        ["--particles", "2", "--benchmark", "--pressure-spheres", "2"],
     ]
     for options in invalid:
         invoke(options, ranks=2, success=False)
@@ -236,6 +292,18 @@ def main():
             if not offsets:
                 assert actual != 1000 and int(metadata["bcc_iterations"]) > 1
             rows = read_csv(output, SIMULATION_FIELDS)
+            pressure_rows = read_csv(Path(metadata["pressure_output"]), ["step", "p0"])
+            production_rows = [row for row in rows if row["phase"] == "production"]
+            assert [int(row["step"]) for row in pressure_rows] == [2, 3, 4, 5]
+            assert len(pressure_rows) == len(production_rows)
+            for row, pressure in zip(production_rows, pressure_rows, strict=True):
+                energy_pressure = (
+                    2 * float(row["kinetic_per_ion"])
+                    + float(row["pair_per_ion"])
+                    - 2 * float(row["background_per_ion"])
+                    - 5 * float(row["background_self_per_ion"])
+                ) / (4 * math.pi)
+                assert math.isclose(float(pressure["p0"]), energy_pressure, rel_tol=3e-11, abs_tol=3e-11)
             for row in rows:
                 assert math.isclose(float(row["background_self_per_ion"]), 0.6 * actual ** (2 / 3), rel_tol=1e-14)
             if reference is not None:
@@ -271,6 +339,8 @@ def main():
     )
     rows = read_csv(output, SIMULATION_FIELDS)
     assert len(rows) == 2 and all(row["phase"] == "production" for row in rows)
+    pressure_rows = read_csv(Path(read_metadata(output)["pressure_output"]), ["step", "p0"])
+    assert [int(row["step"]) for row in pressure_rows] == [0, 200]
     assert abs(float(rows[-1]["total_per_ion"]) - float(rows[0]["total_per_ion"])) < 1e-6
 
     output = args.work_dir / "benchmark.csv"

@@ -175,8 +175,55 @@ energy is accumulated during the existing force evaluation, so sampling does not
 energy reductions use compensated accumulation between SIMD rows, threads, and MPI ranks.
 
 The excess energies from the article can be reconstructed as $u_{p\mathrm{ex}} = u_p-u_c$ and
-$u_{b\mathrm{ex}} = u_b+2u_c$. Pressure, radial profiles, uncertainty estimates, and finite-size extrapolation are
+$u_{b\mathrm{ex}} = u_b+2u_c$. Radial profiles, uncertainty estimates, and finite-size extrapolation are
 outside this minimal version.
+
+### Pressure in concentric spheres
+
+`--pressure-spheres S` selects $S$ concentric spheres with equally spaced radii
+$r_i/R=(S-i)/S$, for $i=0,\ldots,S-1$. The default is one sphere containing the whole system;
+`--pressure-spheres 0` disables pressure output. For example, `--pressure-spheres 3` uses
+$R$, $2R/3$, and $R/3$. The radius $R=N^{1/3}$ uses the actual count after BCC initialization.
+
+The main file's comment header contains `pressure_spheres`, the ordered list `pressure_radii_over_R`,
+and `pressure_output`. Pressure is written separately to `<main stem>-pressure<extension>`
+(for example, `bocp-pressure.csv`), or the path given by `--pressure-output`. Its format is:
+
+```csv
+step,p0,p1,p2
+```
+
+Pressure is calculated and written only during production. The pressure file is opened at the start of production;
+it contains one row per production sample, including the initial production state and final state. Its first global
+`step` is `--equil-steps` (zero when equilibration is skipped), with no duplicated phase-boundary row.
+The main header records `pressure_phase=production`. `--overwrite` applies to both files, and the paths must identify
+different files. Benchmark runs do not calculate or write pressure.
+
+For each sphere, the instantaneous ionic pressure in units of $\epsilon/r_s^3$ is
+
+$$
+p_k = \frac{\displaystyle\sum_{i\in S_k}|\mathbf v_i|^2
+            +\displaystyle\sum_{i<j;\,i,j\in S_k}\frac{1}{r_{ij}}
+            -\displaystyle\sum_{i\in S_k}|\mathbf r_i|^2}{3V_k},
+\qquad V_k=\frac{4\pi r_k^3}{3}.
+$$
+
+Here $S_k$ is the set of ions in sphere $k$. Sphere boundaries are inclusive; the outer sphere
+contains all confined ions. Both members of a pair must belong to the sphere. Exterior ions contribute neither pair
+terms nor kinetic terms, and an empty sphere has zero pressure. Production velocities are sampled after the final Verlet
+kick; no center-of-mass velocity is subtracted.
+
+The pair/background term follows `sphere_virial()` in `/home/kein/repos/ocp-framework/src/ocp-framework.cpp`.
+As requested here, its global-temperature ideal term is replaced by the local velocity-squared sum.
+Equivalently, the potential term is the virial of forces computed from the selected ions plus the background force
+$-\mathbf r_i$. Summing the existing total forces over selected ions would incorrectly include exterior pairs.
+
+The force kernel reuses pair distances on energy-sampling steps. It assigns each pair to the smallest sphere containing
+both ions and sums inward-bin contributions into enclosing spheres. There is no pressure bookkeeping during
+equilibration or on unsampled force evaluations. When equilibration is used, one force/energy evaluation at the start of
+production initializes pressure sums for that first sample; subsequent samples reuse their normal force evaluation.
+Tests compare this energy-based result with an independent force virial and check boundary selection, empty spheres,
+exterior-ion exclusion, and MPI/thread agreement.
 
 ## Four-node benchmarks
 
