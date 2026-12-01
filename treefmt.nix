@@ -203,6 +203,7 @@ in
       ];
       buildInputs = [
         pkgs.mpi
+        pkgs.nlohmann_json
         llvm.openmp
       ];
       cmakeFlags = [

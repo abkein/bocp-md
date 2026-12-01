@@ -84,8 +84,10 @@ ctest --test-dir /home/kein/codex-files/bocp-md/build --output-on-failure
 
 On the cluster, load its C++ compiler, CMake, and MPI modules, then use the same CMake commands with a persistent build
 path available there. Select its wrapper explicitly if necessary with `-DCMAKE_CXX_COMPILER=mpicxx`. Python 3.10+ is
-needed only for the tests; `-DBUILD_TESTING=OFF` builds just the program. Always launch with the MPI installation
-against which the executable was linked. The core requests `MPI_THREAD_FUNNELED`, with all MPI calls on the main thread.
+needed only for the tests; `-DBUILD_TESTING=OFF` builds just the program. The build also requires nlohmann/json with its
+CMake package configuration (`nlohmann_json`); the Nix package and development shell provide it. Always launch with the
+MPI installation against which the executable was linked. The core requests `MPI_THREAD_FUNNELED`, with all MPI calls
+on the main thread.
 
 Build controls and their `bocp.nix` arguments are:
 
@@ -119,7 +121,7 @@ CMake build inside `nix develop`, unset those variables in that shell as well. T
 Tests cover independent force and energy references, finite-difference gradients, internal-force cancellation, harmonic
 and Coulomb integration, wall geometry and time reversal, Langevin statistics, initialization statistics, invalid
 inputs, output protection, and agreement across one to three ranks and one to three threads. Runs include partial tiles
-and ranks with no assigned pairs. Test CSV files are retained under the build directory's `test-runs/`.
+and ranks with no assigned pairs. Test CSV and JSON files are retained under the build directory's `test-runs/`.
 `uniform_initialization` checks minimum separation, MAXTRY failure, and 300,000-ion placement. `bcc_convergence`
 checks 26 combinations of count and displacement, including 300,000 ions, against an independent lattice-site count.
 It also verifies unchanged spacing, containment, the displaced central ion, and one-iteration stability of the result.
@@ -153,8 +155,18 @@ uniform initialization.
 
 ## Output
 
-CSV comments beginning with `#` record units, run parameters, seed, requested thread layout, memory requirements, and
-elapsed time. Data rows contain:
+Each run writes metadata to a separate JSON file beside the main CSV, replacing its extension with `.json`
+(for example, `--output runs/example.csv` produces `runs/example.json`; an extensionless `runs/example` also produces
+`runs/example.json`). This applies to simulations and benchmarks. The JSON retains the former comment-header keys
+for units, run parameters, seed, thread layout, memory requirements, initialization, and pressure settings. Numeric
+values are JSON numbers, flags are booleans, and `pressure_radii_over_R` is an array of numbers.
+
+Metadata is written after initialization, before the first force evaluation. On successful completion, the JSON is
+updated with the total `elapsed_seconds`. All output paths must identify different files; `--overwrite` applies to
+the JSON and both CSV files, and existing paths are checked before any file is opened.
+
+CSV files contain only a column header and data rows, without `#` comments or a footer. The main simulation CSV columns
+are:
 
 | Column                                | Definition                                                                   |
 | ------------------------------------- | ---------------------------------------------------------------------------- |
@@ -185,7 +197,7 @@ $r_i/R=(S-i)/S$, for $i=0,\ldots,S-1$. The default is one sphere containing the 
 `--pressure-spheres 0` disables pressure output. For example, `--pressure-spheres 3` uses
 $R$, $2R/3$, and $R/3$. The radius $R=N^{1/3}$ uses the actual count after BCC initialization.
 
-The main file's comment header contains `pressure_spheres`, the ordered list `pressure_radii_over_R`,
+The JSON metadata contains `pressure_spheres`, the ordered array `pressure_radii_over_R`,
 and `pressure_output`. Pressure is written separately to `<main stem>-pressure<extension>`
 (for example, `bocp-pressure.csv`), or the path given by `--pressure-output`. Its format is:
 
@@ -196,8 +208,7 @@ step,p0,p1,p2
 Pressure is calculated and written only during production. The pressure file is opened at the start of production;
 it contains one row per production sample, including the initial production state and final state. Its first global
 `step` is `--equil-steps` (zero when equilibration is skipped), with no duplicated phase-boundary row.
-The main header records `pressure_phase=production`. `--overwrite` applies to both files, and the paths must identify
-different files. Benchmark runs do not calculate or write pressure.
+The JSON records `"pressure_phase": "production"`. Benchmark runs do not calculate or write pressure.
 
 For each sphere, the instantaneous ionic pressure in units of $\epsilon/r_s^3$ is
 

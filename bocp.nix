@@ -3,6 +3,7 @@
   stdenv,
   cmake,
   mpi,
+  nlohmann_json,
   python3,
   nativeArch ? false,
   fastMath ? false,
@@ -36,7 +37,10 @@ stdenv.mkDerivation {
   };
 
   nativeBuildInputs = [ cmake ];
-  buildInputs = [ mpi ];
+  buildInputs = [
+    mpi
+    nlohmann_json
+  ];
   nativeCheckInputs = [ python3 ];
   doCheck = true;
   cmakeFlags = [

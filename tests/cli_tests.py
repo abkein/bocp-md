@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import json
 import math
 import subprocess
 from pathlib import Path
@@ -26,7 +27,7 @@ BENCHMARK_FIELDS = ["evaluation", "seconds", "distinct_pairs", "pairs_per_second
 
 def read_csv(path, expected_fields):
     with path.open() as source:
-        reader = csv.DictReader(line for line in source if not line.startswith("#"))
+        reader = csv.DictReader(source)
         if reader.fieldnames != expected_fields:
             raise AssertionError(
                 f"{path}: invalid CSV header: expected {expected_fields!r}, "
@@ -40,11 +41,15 @@ def read_csv(path, expected_fields):
 
 
 def read_metadata(path):
-    return dict(
-        line[2:].rstrip().split("=", 1)
-        for line in path.read_text().splitlines()
-        if line.startswith("# ") and "=" in line
-    )
+    metadata = json.loads(path.with_suffix(".json").read_text())
+    assert isinstance(metadata, dict)
+    for field in ["fast_math", "check_mpi_hot", "benchmark"]:
+        assert type(metadata[field]) is bool, (field, metadata[field])
+    for field in ["particles", "requested_particles", "seed", "mpi_ranks", "omp_threads_per_rank", "pressure_spheres"]:
+        assert type(metadata[field]) is int, (field, metadata[field])
+    assert isinstance(metadata["pressure_radii_over_R"], list)
+    assert math.isfinite(metadata["elapsed_seconds"]) and metadata["elapsed_seconds"] > 0
+    return metadata
 
 
 def main():
@@ -89,8 +94,10 @@ def main():
         )
         rows = read_csv(output, SIMULATION_FIELDS)
         metadata = read_metadata(output)
-        assert int(metadata["pressure_spheres"]) == 3
-        assert [float(v) for v in metadata["pressure_radii_over_R"].split(",")] == [1.0, 2 / 3, 1 / 3]
+        assert metadata["pressure_spheres"] == 3
+        assert metadata["pressure_radii_over_R"] == [1.0, 2 / 3, 1 / 3]
+        assert metadata["mpi_ranks"] == ranks and metadata["omp_threads_per_rank"] == threads
+        assert metadata["seed"] == 13 and metadata["benchmark"] is False
         pressure_path = output.with_name(output.stem + "-pressure.csv")
         assert Path(metadata["pressure_output"]) == pressure_path
         pressure_rows = read_csv(pressure_path, ["step", "p0", "p1", "p2"])
@@ -156,7 +163,7 @@ def main():
     # Reproduce the original extra-newline failure and require an actionable
     # diagnostic instead of a downstream KeyError for "phase".
     malformed = args.work_dir / "blank-header.csv"
-    malformed.write_text(output.read_text().replace("\nphase,", "\n\nphase,", 1))
+    malformed.write_text("\n" + output.read_text())
     try:
         read_csv(malformed, SIMULATION_FIELDS)
     except AssertionError as error:
@@ -166,9 +173,11 @@ def main():
 
     fresh = args.work_dir / "exclusive-create.csv"
     fresh.unlink(missing_ok=True)
+    fresh.with_suffix(".json").unlink(missing_ok=True)
     fresh.with_name(fresh.stem + "-pressure.csv").unlink(missing_ok=True)
     invoke([*base, "--output", str(fresh)], ranks=2)
     assert read_csv(fresh, SIMULATION_FIELDS)
+    assert read_metadata(fresh)["particles"] == 521
 
     protected = args.work_dir / "protected.csv"
     protected.write_text("preserve this file\n")
@@ -178,32 +187,90 @@ def main():
     invoke([*base, "--output", str(protected), "--overwrite"], ranks=2)
     assert read_csv(protected, SIMULATION_FIELDS)
 
-    # Linux's full device opens successfully but rejects writes/flushes. A disk
-    # error must abort the MPI run rather than silently reporting success.
+    # Linux's full device opens successfully but rejects writes/flushes. Keep
+    # its companion output in the test directory by using a symlink.
     if Path("/dev/full").exists():
-        failure = invoke(
-            [*base, "--pressure-spheres", "0", "--output", "/dev/full", "--overwrite"], ranks=2, success=False
-        )
-        assert "Failed to write /dev/full" in failure.stderr, failure.stderr
+        for suffix in [".csv", ".json"]:
+            full = args.work_dir / f"full-{suffix[1:]}.csv"
+            full.unlink(missing_ok=True)
+            full.with_suffix(".json").unlink(missing_ok=True)
+            full.with_suffix(suffix).symlink_to("/dev/full")
+            failure = invoke(
+                [*base, "--pressure-spheres", "0", "--output", str(full), "--overwrite"], ranks=2, success=False
+            )
+            assert f"Failed to write {full.with_suffix(suffix)}" in failure.stderr, failure.stderr
+            if suffix == ".csv":
+                # Metadata is already available even if the run fails later.
+                incomplete_metadata = json.loads(full.with_suffix(".json").read_text())
+                assert incomplete_metadata["particles"] == 521 and "elapsed_seconds" not in incomplete_metadata
+
+    # Existing metadata must be detected before creating either CSV file.
+    protected_main = args.work_dir / "protected-metadata.csv"
+    protected_main.unlink(missing_ok=True)
+    protected_pressure = protected_main.with_name(protected_main.stem + "-pressure.csv")
+    protected_pressure.unlink(missing_ok=True)
+    protected_metadata = protected_main.with_suffix(".json")
+    protected_metadata.write_text("preserve metadata\n")
+    failure = invoke([*base, "--output", str(protected_main)], ranks=2, success=False)
+    assert str(protected_metadata) in failure.stderr and not protected_main.exists() and not protected_pressure.exists()
+    assert protected_metadata.read_text() == "preserve metadata\n"
+    invoke([*base, "--output", str(protected_main), "--overwrite"], ranks=2)
+    assert read_metadata(protected_main)["particles"] == 521
 
     # Existing pressure output must be detected before creating the main file.
     custom_main = args.work_dir / "custom-main.csv"
     custom_main.unlink(missing_ok=True)
-    custom_pressure = args.work_dir / "custom-pressure.csv"
+    custom_main.with_suffix(".json").unlink(missing_ok=True)
+    custom_pressure = args.work_dir / 'custom-"pressure\\data.csv'
     custom_pressure.write_text("preserve pressure\n")
     failure = invoke(
         [*base, "--output", str(custom_main), "--pressure-output", str(custom_pressure)], ranks=2, success=False
     )
-    assert str(custom_pressure) in failure.stderr and not custom_main.exists()
+    assert (
+        str(custom_pressure) in failure.stderr
+        and not custom_main.exists()
+        and not custom_main.with_suffix(".json").exists()
+    )
     assert custom_pressure.read_text() == "preserve pressure\n"
     invoke([*base, "--output", str(custom_main), "--pressure-output", str(custom_pressure), "--overwrite"], ranks=2)
     assert read_csv(custom_pressure, ["step", "p0"])
+    assert read_metadata(custom_main)["pressure_output"] == str(custom_pressure)
     invoke([*base, "--output", str(custom_main), "--pressure-output", str(custom_main), "--overwrite"], success=False)
+    previous = custom_main.with_suffix(".json").read_text()
+    for options in [
+        ["--output", str(custom_main.with_suffix(".json"))],
+        ["--output", str(custom_main), "--pressure-output", str(custom_main.with_suffix(".json"))],
+    ]:
+        failure = invoke([*base, *options, "--overwrite"], ranks=2, success=False)
+        assert "must be different files" in failure.stderr, failure.stderr
+        assert custom_main.with_suffix(".json").read_text() == previous
+
+    # Symlink and hard-link aliases must not let one output truncate another.
+    for hard_link in [False, True]:
+        alias = args.work_dir / f"alias-{hard_link}.csv"
+        alias.unlink(missing_ok=True)
+        if hard_link:
+            alias.hardlink_to(custom_main.with_suffix(".json"))
+        else:
+            alias.symlink_to(custom_main.with_suffix(".json"))
+        failure = invoke(
+            [*base, "--output", str(custom_main), "--pressure-output", str(alias), "--overwrite"],
+            ranks=2,
+            success=False,
+        )
+        assert "must be different files" in failure.stderr, failure.stderr
+        assert custom_main.with_suffix(".json").read_text() == previous
     disabled = args.work_dir / "pressure-disabled.csv"
     disabled_pressure = disabled.with_name(disabled.stem + "-pressure.csv")
     disabled_pressure.unlink(missing_ok=True)
     invoke([*base, "--pressure-spheres", "0", "--output", str(disabled), "--overwrite"])
-    assert not disabled_pressure.exists() and read_metadata(disabled)["pressure_spheres"] == "0"
+    disabled_metadata = read_metadata(disabled)
+    assert not disabled_pressure.exists() and disabled_metadata["pressure_spheres"] == 0
+    assert disabled_metadata["pressure_radii_over_R"] == [] and disabled_metadata["pressure_output"] == ""
+
+    no_extension = args.work_dir / "without-extension"
+    invoke([*base, "--output", str(no_extension), "--overwrite"])
+    assert read_metadata(no_extension)["particles"] == 521 and read_csv(no_extension, SIMULATION_FIELDS)
 
     invalid = [
         [],
@@ -285,12 +352,12 @@ def main():
                 ranks,
             )
             metadata = read_metadata(output)
-            actual = int(metadata["particles"])
-            assert int(metadata["requested_particles"]) == 1000
-            assert metadata["initialization"] == "bcc" and int(metadata["bcc_iterations"]) > 0
-            assert math.isclose(float(metadata["radius"]), actual ** (1 / 3), rel_tol=1e-14)
+            actual = metadata["particles"]
+            assert metadata["requested_particles"] == 1000
+            assert metadata["initialization"] == "bcc" and metadata["bcc_iterations"] > 0
+            assert math.isclose(metadata["radius"], actual ** (1 / 3), rel_tol=1e-14)
             if not offsets:
-                assert actual != 1000 and int(metadata["bcc_iterations"]) > 1
+                assert actual != 1000 and metadata["bcc_iterations"] > 1
             rows = read_csv(output, SIMULATION_FIELDS)
             pressure_rows = read_csv(Path(metadata["pressure_output"]), ["step", "p0"])
             production_rows = [row for row in rows if row["phase"] == "production"]
@@ -332,6 +399,8 @@ def main():
             "200",
             "--sample-every",
             "1000",
+            "--seed",
+            str(2**64 - 1),
             "--output",
             str(output),
             "--overwrite",
@@ -339,6 +408,7 @@ def main():
     )
     rows = read_csv(output, SIMULATION_FIELDS)
     assert len(rows) == 2 and all(row["phase"] == "production" for row in rows)
+    assert read_metadata(output)["seed"] == 2**64 - 1
     pressure_rows = read_csv(Path(read_metadata(output)["pressure_output"]), ["step", "p0"])
     assert [int(row["step"]) for row in pressure_rows] == [0, 200]
     assert abs(float(rows[-1]["total_per_ion"]) - float(rows[0]["total_per_ion"])) < 1e-6
@@ -350,6 +420,9 @@ def main():
     )
     rows = read_csv(output, BENCHMARK_FIELDS)
     assert len(rows) == 2
+    metadata = read_metadata(output)
+    assert metadata["benchmark"] is True and metadata["particles"] == 257
+    assert metadata["pressure_spheres"] == 0 and metadata["pressure_radii_over_R"] == []
     for row in rows:
         assert float(row["seconds"]) > 0
         assert float(row["distinct_pairs"]) == 257 * 256 / 2

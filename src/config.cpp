@@ -25,6 +25,11 @@ namespace bocp {
       }
       return value;
     }
+
+    bool same_file(const std::string& first, const std::string& second) {
+      return std::filesystem::weakly_canonical(first) == std::filesystem::weakly_canonical(second)
+          || (std::filesystem::exists(first) && std::filesystem::exists(second) && std::filesystem::equivalent(first, second));
+    }
   }    // namespace
 
   Config parse_config(const int argc, char** argv) {
@@ -126,6 +131,11 @@ namespace bocp {
       throw std::invalid_argument("Thread and benchmark repeat counts must be positive");
     }
     if (c.output.empty()) { throw std::invalid_argument("--output cannot be empty"); }
+    const std::filesystem::path main_path(c.output);
+    c.metadata_output = std::filesystem::path(main_path).replace_extension(".json").string();
+    if (same_file(c.output, c.metadata_output)) {
+      throw std::invalid_argument("Main and metadata output paths must be different files (metadata uses <output stem>.json)");
+    }
     if (c.pressure_spheres > static_cast<std::size_t>(INT_MAX)) { throw std::invalid_argument("--pressure-spheres must be between 0 and INT_MAX"); }
     if (c.benchmark) {
       if (seen.contains("--pressure-spheres") || seen.contains("--pressure-output")) {
@@ -137,15 +147,11 @@ namespace bocp {
       throw std::invalid_argument("--pressure-output requires a nonempty path and positive --pressure-spheres");
     }
     if (c.pressure_spheres > 0 && c.pressure_output.empty()) {
-      const std::filesystem::path main_path(c.output);
       const auto extension = main_path.has_extension() ? main_path.extension().string() : ".csv";
       c.pressure_output    = (main_path.parent_path() / (main_path.stem().string() + "-pressure" + extension)).string();
     }
-    if (c.pressure_spheres > 0
-        && (std::filesystem::weakly_canonical(c.output) == std::filesystem::weakly_canonical(c.pressure_output)
-            || (std::filesystem::exists(c.output) && std::filesystem::exists(c.pressure_output)
-                && std::filesystem::equivalent(c.output, c.pressure_output)))) {
-      throw std::invalid_argument("Main and pressure output paths must be different files");
+    if (c.pressure_spheres > 0 && (same_file(c.output, c.pressure_output) || same_file(c.metadata_output, c.pressure_output))) {
+      throw std::invalid_argument("Main, metadata, and pressure output paths must be different files");
     }
     if (!(c.initialization.min_distance >= 0.0) || !finite_or_unchecked(c.initialization.min_distance)) {
       throw std::invalid_argument("--min-distance must be finite and nonnegative");
@@ -189,7 +195,7 @@ Options:
   --seed SEED            Unsigned 64-bit seed (default 1)
   --sample-every K        Sample interval within each phase (default 100)
   --threads T            OpenMP threads per rank (default OMP_NUM_THREADS/runtime)
-  --output PATH          CSV output (default bocp.csv)
+  --output PATH          CSV output (default bocp.csv); metadata in <output stem>.json
   --pressure-spheres S   Equally spaced radii R, (S-1)R/S, ..., R/S (default 1; 0 disables)
   --pressure-output PATH Pressure CSV (default <output stem>-pressure<extension>)
   --overwrite            Explicitly permit replacement of existing output
