@@ -17,7 +17,7 @@
       system:
       let
         pkgs = import nixpkgs { inherit system; };
-        lib = pkgs.lib;
+
         bocp = pkgs.callPackage ./bocp.nix {
           nativeArch = true;
           fastMath = true;
