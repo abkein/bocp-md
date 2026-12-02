@@ -177,10 +177,14 @@ def main():
     fresh = args.work_dir / "exclusive-create.csv"
     fresh.unlink(missing_ok=True)
     fresh.with_suffix(".json").unlink(missing_ok=True)
-    fresh.with_name(fresh.stem + "-pressure.csv").unlink(missing_ok=True)
+    fresh_pressure = fresh.with_name(fresh.stem + "-pressure.csv")
+    fresh_pressure.unlink(missing_ok=True)
     invoke([*base, "--output", str(fresh)], ranks=2)
     assert read_csv(fresh, SIMULATION_FIELDS)
-    assert read_metadata(fresh)["particles"] == 521
+    metadata = read_metadata(fresh)
+    assert metadata["particles"] == 521 and metadata["pressure_spheres"] == 0
+    assert metadata["pressure_radii_over_R"] == [] and metadata["pressure_output"] == ""
+    assert not fresh_pressure.exists()
 
     protected = args.work_dir / "protected.csv"
     protected.write_text("preserve this file\n")
@@ -208,16 +212,17 @@ def main():
                 assert incomplete_metadata["particles"] == 521 and "elapsed_seconds" not in incomplete_metadata
 
     # Existing metadata must be detected before creating either CSV file.
+    one_sphere = [*base, "--pressure-spheres", "1"]
     protected_main = args.work_dir / "protected-metadata.csv"
     protected_main.unlink(missing_ok=True)
     protected_pressure = protected_main.with_name(protected_main.stem + "-pressure.csv")
     protected_pressure.unlink(missing_ok=True)
     protected_metadata = protected_main.with_suffix(".json")
     protected_metadata.write_text("preserve metadata\n")
-    failure = invoke([*base, "--output", str(protected_main)], ranks=2, success=False)
+    failure = invoke([*one_sphere, "--output", str(protected_main)], ranks=2, success=False)
     assert str(protected_metadata) in failure.stderr and not protected_main.exists() and not protected_pressure.exists()
     assert protected_metadata.read_text() == "preserve metadata\n"
-    invoke([*base, "--output", str(protected_main), "--overwrite"], ranks=2)
+    invoke([*one_sphere, "--output", str(protected_main), "--overwrite"], ranks=2)
     assert read_metadata(protected_main)["particles"] == 521
 
     # Existing pressure output must be detected before creating the main file.
@@ -227,7 +232,7 @@ def main():
     custom_pressure = args.work_dir / 'custom-"pressure\\data.csv'
     custom_pressure.write_text("preserve pressure\n")
     failure = invoke(
-        [*base, "--output", str(custom_main), "--pressure-output", str(custom_pressure)], ranks=2, success=False
+        [*one_sphere, "--output", str(custom_main), "--pressure-output", str(custom_pressure)], ranks=2, success=False
     )
     assert (
         str(custom_pressure) in failure.stderr
@@ -235,16 +240,20 @@ def main():
         and not custom_main.with_suffix(".json").exists()
     )
     assert custom_pressure.read_text() == "preserve pressure\n"
-    invoke([*base, "--output", str(custom_main), "--pressure-output", str(custom_pressure), "--overwrite"], ranks=2)
+    invoke(
+        [*one_sphere, "--output", str(custom_main), "--pressure-output", str(custom_pressure), "--overwrite"], ranks=2
+    )
     assert read_csv(custom_pressure, ["step", "p0"])
     assert read_metadata(custom_main)["pressure_output"] == str(custom_pressure)
-    invoke([*base, "--output", str(custom_main), "--pressure-output", str(custom_main), "--overwrite"], success=False)
+    invoke(
+        [*one_sphere, "--output", str(custom_main), "--pressure-output", str(custom_main), "--overwrite"], success=False
+    )
     previous = custom_main.with_suffix(".json").read_text()
     for options in [
         ["--output", str(custom_main.with_suffix(".json"))],
         ["--output", str(custom_main), "--pressure-output", str(custom_main.with_suffix(".json"))],
     ]:
-        failure = invoke([*base, *options, "--overwrite"], ranks=2, success=False)
+        failure = invoke([*one_sphere, *options, "--overwrite"], ranks=2, success=False)
         assert "must be different files" in failure.stderr, failure.stderr
         assert custom_main.with_suffix(".json").read_text() == previous
 
@@ -257,7 +266,7 @@ def main():
         else:
             alias.symlink_to(custom_main.with_suffix(".json"))
         failure = invoke(
-            [*base, "--output", str(custom_main), "--pressure-output", str(alias), "--overwrite"],
+            [*one_sphere, "--output", str(custom_main), "--pressure-output", str(alias), "--overwrite"],
             ranks=2,
             success=False,
         )
@@ -288,6 +297,7 @@ def main():
         [*base, "--output"],
         [*base, "--pressure-spheres", "-1"],
         [*base, "--pressure-spheres", "2147483648"],
+        [*base, "--pressure-output", "ignored.csv"],
         [*base, "--pressure-spheres", "0", "--pressure-output", "ignored.csv"],
         ["--particles", "2", "--benchmark", "--pressure-spheres", "2"],
     ]
@@ -346,6 +356,8 @@ def main():
                     "--init",
                     "bcc",
                     *offsets,
+                    "--pressure-spheres",
+                    "1",
                     "--threads",
                     "2",
                     "--output",
@@ -404,6 +416,8 @@ def main():
             "1000",
             "--seed",
             str(2**64 - 1),
+            "--pressure-spheres",
+            "1",
             "--output",
             str(output),
             "--overwrite",
@@ -438,8 +452,6 @@ def main():
             "7",
             "--sample-every",
             "3",
-            "--pressure-spheres",
-            "0",
             "--output",
             str(output),
             "--overwrite",

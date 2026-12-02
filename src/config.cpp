@@ -137,11 +137,8 @@ namespace bocp {
       throw std::invalid_argument("Main and metadata output paths must be different files (metadata uses <output stem>.json)");
     }
     if (c.pressure_spheres > static_cast<std::size_t>(INT_MAX)) { throw std::invalid_argument("--pressure-spheres must be between 0 and INT_MAX"); }
-    if (c.benchmark) {
-      if (seen.contains("--pressure-spheres") || seen.contains("--pressure-output")) {
-        throw std::invalid_argument("Pressure output is available only for simulation runs");
-      }
-      c.pressure_spheres = 0;
+    if (c.benchmark && (seen.contains("--pressure-spheres") || seen.contains("--pressure-output"))) {
+      throw std::invalid_argument("Pressure output is available only for simulation runs");
     }
     if (seen.contains("--pressure-output") && (c.pressure_output.empty() || c.pressure_spheres == 0)) {
       throw std::invalid_argument("--pressure-output requires a nonempty path and positive --pressure-spheres");
@@ -196,8 +193,8 @@ Options:
   --sample-every K        Sample interval within each phase (default 100)
   --threads T            OpenMP threads per rank (default OMP_NUM_THREADS/runtime)
   --output PATH          CSV output (default bocp.csv); metadata in <output stem>.json
-  --pressure-spheres S   Equally spaced radii R, (S-1)R/S, ..., R/S (default 1; 0 disables)
-  --pressure-output PATH Pressure CSV (default <output stem>-pressure<extension>)
+  --pressure-spheres S   Sample S spheres with radii R, (S-1)R/S, ..., R/S (default 0, disabled)
+  --pressure-output PATH Sphere CSV path for S > 0 (default <output stem>-pressure<extension>)
   --overwrite            Explicitly permit replacement of existing output
   --benchmark            Time force evaluations of a fixed random configuration
   --benchmark-repeats K  Timed evaluations, after one warmup (default 3)

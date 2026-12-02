@@ -212,9 +212,9 @@ The internal term is sampled at the end of each interval, so the estimate also d
 
 ### Pressure in concentric spheres
 
-`--pressure-spheres S` selects $S$ concentric spheres with equally spaced radii
-$r_i/R=(S-i)/S$, for $i=0,\ldots,S-1$. The default is one sphere containing the whole system;
-`--pressure-spheres 0` disables the separate sphere CSV. For example, `--pressure-spheres 3` uses
+Sphere pressure calculations and their separate CSV are disabled by default (`--pressure-spheres 0`).
+Pass `--pressure-spheres S` with $S>0$ to sample $S$ concentric spheres with equally spaced radii
+$r_i/R=(S-i)/S$, for $i=0,\ldots,S-1$. For example, `--pressure-spheres 3` uses
 $R$, $2R/3$, and $R/3$. The radius $R=N^{1/3}$ uses the actual count after BCC initialization.
 
 The JSON metadata contains `pressure_spheres`, the ordered array `pressure_radii_over_R`,
