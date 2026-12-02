@@ -1,9 +1,18 @@
 {
   inputs = {
-    system-flake.url = "path:/home/kein/nixos-configuration";
-    nixpkgs.follows = "system-flake/nixpkgs";
-    flake-utils.follows = "system-flake/flake-utils";
-    treefmt-nix.follows = "system-flake/treefmt-nix";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+
+    systems.url = "github:nix-systems/default";
+
+    flake-utils = {
+      url = "github:numtide/flake-utils";
+      inputs.systems.follows = "systems";
+    };
+
+    treefmt-nix = {
+      url = "github:numtide/treefmt-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -13,7 +22,16 @@
       flake-utils,
       ...
     }@inputs:
-    flake-utils.lib.eachDefaultSystem (
+    {
+      overlays.default = prev: final: {
+        bocp = final.callPackage ./bocp.nix {
+          nativeArch = true;
+          fastMath = true;
+          checkMpiHot = false;
+        };
+      };
+    }
+    // (flake-utils.lib.eachDefaultSystem (
       system:
       let
         pkgs = import nixpkgs { inherit system; };
@@ -48,5 +66,5 @@
           preferLocalBuild = true;
         };
       }
-    );
+    ));
 }

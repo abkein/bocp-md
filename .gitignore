@@ -5,6 +5,9 @@ result
 out
 
 .envrc
+.rumdl.toml
 
 CMakeUserPresets.json
 AGENTS.md
+export_compile_commands_cppcheck.py
+update-flake.py
