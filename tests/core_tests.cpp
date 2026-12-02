@@ -32,7 +32,8 @@ namespace {
   }
 
   // Independent, sequential collision solver used only for non-grazing tests.
-  void reference_drift(bocp::Vec3& p, bocp::Vec3& v, const double radius, double time) {
+  double reference_drift(bocp::Vec3& p, bocp::Vec3& v, const double radius, double time) {
+    double impulse = 0.0;
     for (int collision = 0; time > 0.0; ++collision) {
       require(collision < 1000, "Reference collision loop limit");
       const double a = bocp::dot(v, v), b = bocp::dot(p, v);
@@ -40,19 +41,24 @@ namespace {
       const double hit = std::max(0.0, (-b + std::sqrt(b * b - a * c)) / a);
       if (time < hit) {
         p = p + v * time;
-        return;
+        break;
       }
-      p             = p + v * hit;
-      p             = p * (radius / bocp::norm(p));
-      const auto n  = p * (1.0 / radius);
-      v             = v - n * (2.0 * bocp::dot(v, n));
-      time         -= hit;
+      p                    = p + v * hit;
+      p                    = p * (radius / bocp::norm(p));
+      const auto n         = p * (1.0 / radius);
+      const auto incoming  = v;
+      v                    = v - n * (2.0 * bocp::dot(v, n));
+      impulse             += bocp::dot(incoming - v, n);
+      time                -= hit;
     }
+    return impulse;
   }
 
   void reflections() {
     bocp::Vec3 p{.x = 0, .y = 0, .z = 0}, v{.x = 1, .y = 0, .z = 0};
-    require(bocp::reflected_drift(p, v, 1.0, 3.25), "Radial drift failed");
+    double impulse{};
+    require(bocp::reflected_drift(p, v, 1.0, 3.25, &impulse), "Radial drift failed");
+    near(impulse, 4.0, 2e-15, "Two radial bounces transfer two impulses");
     near(p, {.x = -0.75, .y = 0, .z = 0}, 2e-15, "Multiple radial bounces position");
     near(v, {.x = 1, .y = 0, .z = 0}, 2e-15, "Multiple radial bounces velocity");
     for (const bocp::Vec3 velocity :
@@ -80,16 +86,19 @@ namespace {
     }
     p = {.x = 1, .y = 0, .z = 0};
     v = {.x = 1, .y = 0, .z = 0};
-    require(bocp::reflected_drift(p, v, 1.0, 0.25), "Outward wall start failed");
+    require(bocp::reflected_drift(p, v, 1.0, 0.25, &impulse), "Outward wall start failed");
+    near(impulse, 2.0, 2e-15, "Outward wall start impulse");
     near(p, {.x = 0.75, .y = 0, .z = 0}, 2e-15, "Outward wall start position");
     near(v, {.x = -1, .y = 0, .z = 0}, 2e-15, "Outward wall start reflection");
     p = {.x = 1, .y = 0, .z = 0};
     v = {.x = -1, .y = 0, .z = 0};
-    require(bocp::reflected_drift(p, v, 1.0, 0.25), "Inward wall start failed");
+    require(bocp::reflected_drift(p, v, 1.0, 0.25, &impulse), "Inward wall start failed");
+    near(impulse, 0.0, 0.0, "Inward wall start impulse");
     near(p, {.x = 0.75, .y = 0, .z = 0}, 2e-15, "Inward wall start position");
     p = {.x = 1, .y = 0, .z = 0};
     v = {.x = 0, .y = 1, .z = 0};
-    require(bocp::reflected_drift(p, v, 1.0, std::numbers::pi / 2), "Tangent drift failed");
+    require(bocp::reflected_drift(p, v, 1.0, std::numbers::pi / 2, &impulse), "Tangent drift failed");
+    near(impulse, std::numbers::pi / 2, 2e-15, "Grazing limit of normal impulse");
     near(p, {.x = 0, .y = 1, .z = 0}, 2e-15, "Tangent limiting position");
     near(v, {.x = -1, .y = 0, .z = 0}, 2e-15, "Tangent limiting velocity");
     p                          = {.x = 1, .y = 0, .z = 0};
@@ -108,8 +117,9 @@ namespace {
       p               = initial;
       v               = velocity;
       auto ref_p = p, ref_v = v;
-      reference_drift(ref_p, ref_v, 1.0, dt);
-      require(bocp::reflected_drift(p, v, 1.0, dt), "Random drift failed");
+      const double ref_impulse = reference_drift(ref_p, ref_v, 1.0, dt);
+      require(bocp::reflected_drift(p, v, 1.0, dt, &impulse), "Random drift failed");
+      near(impulse, ref_impulse, 2e-11, "Analytic versus sequential wall impulse");
       near(p, ref_p, 2e-11, "Analytic versus sequential reflection position");
       near(v, ref_v, 2e-11, "Analytic versus sequential reflection velocity");
       near(bocp::norm(v), bocp::norm(velocity), 3e-15, "Reflection speed preservation");

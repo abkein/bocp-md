@@ -73,7 +73,8 @@ namespace {
           close(force.pressure_spheres()[s].radius_fraction, fraction, "Sphere radius sequence");
           close(p[s], reference_pressure(state, radius * fraction), "Sphere energy pressure differs from force virial");
         }
-        const auto o         = bocp::observe(state, energy);
+        const auto o = bocp::observe(state, energy);
+        close(o.pressure, p[0], "Without wall impulses the main pressure must match the outer sphere");
         const double density = 3.0 / (4.0 * std::numbers::pi);
         close(p[0], density * (2.0 * o.kinetic + o.pair - 2.0 * o.background - 5.0 * o.background_self) / 3.0,
               "Whole-system pressure does not match the main energy diagnostics");

@@ -58,7 +58,8 @@ namespace bocp {
     }
   }    // namespace
 
-  bool reflected_drift(Vec3& p, Vec3& v, const double radius, const double dt) noexcept(true) {
+  bool reflected_drift(Vec3& p, Vec3& v, const double radius, const double dt, double* wall_impulse) noexcept(true) {
+    if (wall_impulse != nullptr) { *wall_impulse = 0.0; }
     if (!finite(p) || !finite(v) || !(radius > 0.0) || !finite_or_unchecked(radius) || !(dt >= 0.0) || !finite_or_unchecked(dt)) { return false; }
     constexpr double tolerance = 64.0 * std::numeric_limits<double>::epsilon();
     double r                   = norm(p);
@@ -100,9 +101,11 @@ namespace bocp {
       double remaining   = std::max(0.0, length - hit);
       const double chord = 2.0 * radius * mu;
       double angle       = 0.0;
+      double impulse{};
       if (mu == 0.0) {
         // At an exactly tangent surface start the billiard map is singular.
         // Use its grazing limit: motion along the great circle.
+        impulse   = speed * (remaining / radius);
         angle     = std::remainder(remaining / radius, 2.0 * std::numbers::pi);
         remaining = 0.0;
       } else {
@@ -111,9 +114,13 @@ namespace bocp {
         // Derive the integer count from this same remainder. floor(x/chord)
         // can round up while fmod still returns almost one whole chord.
         const double flights = std::round((remaining - residual) / chord);
-        angle                = std::remainder(flights * (2.0 * std::atan2(mu, tangential)), 2.0 * std::numbers::pi);
-        remaining            = residual;
+        // Every hit in a spherical billiard has the same normal speed. The
+        // first contact is followed by one hit per complete chord.
+        impulse   = (2.0 * mu * speed) * (1.0 + flights);
+        angle     = std::remainder(flights * (2.0 * std::atan2(mu, tangential)), 2.0 * std::numbers::pi);
+        remaining = residual;
       }
+      if (wall_impulse != nullptr) { *wall_impulse = impulse; }
       const double cosine = std::cos(angle), sine = std::sin(angle);
       const Vec3 rotated_n = n * cosine + tangent * sine;
       const Vec3 rotated_t = tangent * cosine - n * sine;
@@ -134,18 +141,23 @@ namespace bocp {
     for (std::ptrdiff_t i = 0; i < n; ++i) { state.velocity.set(i, state.velocity.get(i) + state.force.get(i) * dt); }
   }
 
-  void drift(State& state, const double radius, const double dt) {
-    const auto n = static_cast<std::ptrdiff_t>(state.position.size());
-    int invalid  = 0;
+  double drift(State& state, const double radius, const double dt) {
+    const auto n        = static_cast<std::ptrdiff_t>(state.position.size());
+    int invalid         = 0;
+    double wall_impulse = 0.0;
 
-    #pragma omp parallel for default(none) shared(state) firstprivate(n, radius, dt) schedule(static) reduction(| : invalid)
+    #pragma omp parallel for default(none) shared(state) firstprivate(n, radius, dt) schedule(static) reduction(| : invalid) \
+        reduction(+ : wall_impulse)
     for (std::ptrdiff_t i = 0; i < n; ++i) {
       auto p = state.position.get(i), v = state.velocity.get(i);
-      if (!reflected_drift(p, v, radius, dt)) { invalid = 1; }
+      double impulse{};
+      if (!reflected_drift(p, v, radius, dt, &impulse)) { invalid = 1; }
+      wall_impulse += impulse;
       state.position.set(i, p);
       state.velocity.set(i, v);
     }
     if (invalid != 0) { throw std::runtime_error("Invalid reflected drift; check initial state or reduce timestep"); }
+    return wall_impulse;
   }
 
   void thermostat(State& state, const double temperature, const double friction, const double duration, const std::uint64_t seed,
@@ -171,7 +183,7 @@ namespace bocp {
     return invalid == 0;
   }
 
-  Observables observe(const State& state, const double pair_energy) noexcept(true) {
+  Observables observe(const State& state, const double pair_energy, const double wall_virial) noexcept(true) {
     Sum kinetic, radius_squared;
     const auto n = static_cast<double>(state.position.size());
     for (std::size_t i = 0; i < state.position.size(); ++i) {
@@ -187,6 +199,8 @@ namespace bocp {
     o.background_self = 0.6 * r2;
     o.electrostatic   = o.pair + o.background + o.background_self;
     o.total           = o.electrostatic + o.kinetic;
+    // R^3 = N in Coulomb units, so 3V = 4 pi N.
+    o.pressure = (2.0 * kinetic.value() + pair_energy - radius_squared.value() + wall_virial) / (4.0 * std::numbers::pi * n);
     return o;
   }
 

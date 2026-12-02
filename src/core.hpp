@@ -62,18 +62,21 @@ namespace bocp {
   double bcc_lattice_spacing() noexcept(true);
   InitializationReport initialize(State& state, const double radius, const double temperature, const std::uint64_t seed,
                                   const InitializationOptions& options = {});
-  // Exact free-flight billiard map for a sphere. Returns false for invalid state.
-  bool reflected_drift(Vec3& position, Vec3& velocity, const double radius, const double dt) noexcept(true);
+  // Exact free-flight billiard map. On success, wall_impulse receives the total
+  // outward normal momentum delivered to the wall by this ion (unit mass).
+  bool reflected_drift(Vec3& position, Vec3& velocity, const double radius, const double dt, double* wall_impulse = nullptr) noexcept(true);
   void kick(State& state, const double dt) noexcept(true);
-  void drift(State& state, const double radius, const double dt);
+  // The particle state is replicated, so each rank obtains the full impulse.
+  double drift(State& state, const double radius, const double dt);
   void thermostat(State& state, const double temperature, const double friction, const double duration, const std::uint64_t seed,
                   const std::uint64_t stream) noexcept(true);
   bool finite_state(const State& state) noexcept(true);
 
   struct Observables {
     double temperature, kinetic, pair, background, background_self;
-    double electrostatic, total;
+    double electrostatic, total, pressure;
   };
-  Observables observe(const State& state, const double pair_energy) noexcept(true);
+  // wall_virial is the signed wall-on-ion impulse virial per unit simulation time.
+  Observables observe(const State& state, const double pair_energy, const double wall_virial = 0.0) noexcept(true);
 
 }    // namespace bocp

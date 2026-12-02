@@ -104,6 +104,7 @@ namespace {
         {"scratch_bytes_per_rank", scratch_bytes},
         {"particle_state_bytes_per_rank", 9 * c.particles * sizeof(double)},
         {"benchmark", c.benchmark},
+        {"system_pressure_definition", "p0 plus signed wall-on-ion impulse virial / (3 V sample_duration); wall term zero at phase start"},
         {"pressure_spheres", spheres.size()},
         {"pressure_radii_over_R", nlohmann::json::array()},
         {"pressure_output", c.pressure_output},
@@ -115,17 +116,17 @@ namespace {
   }
 
   void sample(Output& output, const bocp::State& state, const double pair_energy, const char* phase, const std::uint64_t step,
-              const std::uint64_t phase_step, const double dt, const double elapsed, const double force_seconds) {
-    const auto o = bocp::observe(state, pair_energy);
+              const std::uint64_t phase_step, const double dt, const double elapsed, const double wall_virial) {
+    const auto o = bocp::observe(state, pair_energy, wall_virial);
     if constexpr (!bocp::fast_math) {
-      for (double const value : {o.temperature, o.kinetic, o.pair, o.background, o.background_self, o.electrostatic, o.total}) {
+      for (double const value : {o.temperature, o.kinetic, o.pair, o.background, o.background_self, o.electrostatic, o.total, o.pressure}) {
         if (!bocp::finite_or_unchecked(value)) { throw std::runtime_error("Nonfinite observable"); }
       }
     }
     std::ostringstream row;
     row << std::setprecision(17) << phase << ',' << step << ',' << phase_step << ',' << static_cast<double>(step) * dt << ',' << o.temperature << ','
-        << o.kinetic << ',' << o.pair << ',' << o.background << ',' << o.background_self << ',' << o.electrostatic << ',' << o.total << ',' << elapsed
-        << ',' << force_seconds << '\n';
+        << o.kinetic << ',' << o.pair << ',' << o.background << ',' << o.background_self << ',' << o.electrostatic << ',' << o.total << ','
+        << o.pressure << ',' << elapsed << '\n';
     output.write(row.str());
   }
 
@@ -208,11 +209,11 @@ namespace {
       if (rank == 0) {
         output->write("phase,step,phase_step,time,temperature,kinetic_per_ion,"
                       "pair_per_ion,background_per_ion,background_self_per_ion,electrostatic_per_ion,"
-                      "total_per_ion,elapsed_seconds,force_seconds\n");
+                      "total_per_ion,pressure,elapsed_seconds\n");
       }
-      const auto sample_now = [&](const char* phase, const std::uint64_t step, const std::uint64_t phase_step) {
+      const auto sample_now = [&](const char* phase, const std::uint64_t step, const std::uint64_t phase_step, const double wall_virial) {
         if (rank == 0) {
-          sample(*output, state, pair_energy, phase, step, phase_step, config.dt, MPI_Wtime() - start, forces.last_seconds());
+          sample(*output, state, pair_energy, phase, step, phase_step, config.dt, MPI_Wtime() - start, wall_virial);
           if (pressure_output) {
             const auto pressures = bocp::sphere_pressures(state, forces.pressure_spheres(), forces.pressure_pair_energies());
             std::ostringstream row;
@@ -242,11 +243,13 @@ namespace {
           // now for the initial production sample, without advancing the state.
           if (config.equil_steps > 0) { pair_energy = forces.evaluate(state, true); }
         }
-        sample_now(name, step, 0);
+        sample_now(name, step, 0, 0.0);
+        bocp::Sum wall_impulse;
+        std::uint64_t previous_sample = 0;
         for (std::uint64_t local_step = 1; local_step <= length; ++local_step) {
           if (equilibrating) { bocp::thermostat(state, temperature, config.friction, config.dt / 2.0, config.seed, 2 * (local_step - 1)); }
           bocp::kick(state, config.dt / 2.0);
-          bocp::drift(state, radius, config.dt);
+          wall_impulse.add(bocp::drift(state, radius, config.dt));
           const bool sampled = local_step % config.sample_every == 0 || local_step == length;
           pair_energy        = forces.evaluate(state, sampled, !equilibrating);
           bocp::kick(state, config.dt / 2.0);
@@ -255,7 +258,13 @@ namespace {
             if (!bocp::finite_state(state)) { throw std::runtime_error("Nonfinite integrated state; reduce timestep"); }
           }
           ++step;
-          if (sampled) { sample_now(name, step, local_step); }
+          if (sampled) {
+            const double duration = static_cast<double>(local_step - previous_sample) * config.dt;
+            // The wall transfers inward momentum to the ions at radius R.
+            sample_now(name, step, local_step, -radius * wall_impulse.value() / duration);
+            wall_impulse    = {};
+            previous_sample = local_step;
+          }
         }
         if (rank == 0) { std::cerr << "Completed " << name << ": " << length << " steps\n"; }
       }

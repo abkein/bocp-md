@@ -168,18 +168,18 @@ the JSON and both CSV files, and existing paths are checked before any file is o
 CSV files contain only a column header and data rows, without `#` comments or a footer. The main simulation CSV columns
 are:
 
-| Column                                | Definition                                                                   |
-| ------------------------------------- | ---------------------------------------------------------------------------- |
-| `phase`, `step`, `phase_step`, `time` | Phase name, global step, step within phase, and global time                  |
-| `temperature`                         | $2K/(3N)$                                                                    |
-| `kinetic_per_ion`                     | $K/N$                                                                        |
-| `pair_per_ion`                        | $u_p = \dfrac{1}{N}\sum_{i<j} \dfrac{1}{\mathbf{r}_{ij}}$                    |
-| `background_per_ion`                  | $u_b = \dfrac{1}{2N}\sum_i^N\mathbf{r}_i^2 - \dfrac{3}{2}N^{2/3}$            |
-| `background_self_per_ion`             | $u_c = \dfrac{3}{5}N^{2/3}$                                                  |
-| `electrostatic_per_ion`               | $u_p + u_b + u_c$                                                            |
-| `total_per_ion`                       | $K/N + u_p + u_b + u_c$                                                      |
-| `elapsed_seconds`                     | Wall time since initialization began                                         |
-| `force_seconds`                       | Rank-zero elapsed time for the latest force evaluation, including reductions |
+| Column                                | Definition                                                              |
+| ------------------------------------- | ----------------------------------------------------------------------- |
+| `phase`, `step`, `phase_step`, `time` | Phase name, global step, step within phase, and global time             |
+| `temperature`                         | $2K/(3N)$                                                               |
+| `kinetic_per_ion`                     | $K/N$                                                                   |
+| `pair_per_ion`                        | $u_p = \dfrac{1}{N}\sum_{i<j} \dfrac{1}{\mathbf{r}_{ij}}$               |
+| `background_per_ion`                  | $u_b = \dfrac{1}{2N}\sum_i^N\mathbf{r}_i^2 - \dfrac{3}{2}N^{2/3}$       |
+| `background_self_per_ion`             | $u_c = \dfrac{3}{5}N^{2/3}$                                             |
+| `electrostatic_per_ion`               | $u_p + u_b + u_c$                                                       |
+| `total_per_ion`                       | $K/N + u_p + u_b + u_c$                                                 |
+| `pressure`                            | Whole-system virial balance including the signed hard-wall impulse term |
+| `elapsed_seconds`                     | Wall time since initialization began                                    |
 
 Samples include the start and end of each phase plus every `--sample-every` steps within that phase. The phase boundary
 appears twice, with identical physical state. Filter for `phase == production` when analyzing NVE results. Potential
@@ -190,11 +190,31 @@ The excess energies from the article can be reconstructed as $u_{p\mathrm{ex}} =
 $u_{b\mathrm{ex}} = u_b+2u_c$. Radial profiles, uncertainty estimates, and finite-size extrapolation are
 outside this minimal version.
 
+### Whole-system pressure
+
+The main CSV reports the ionic virial balance in units of $\epsilon/r_s^3$ at every sample. With $V=4\pi R^3/3$,
+
+$$
+P(t) = p_0(t) - \frac{R}{3V\,\Delta t}\sum_{\mathrm{hits}} 2 v_n^{\mathrm{in}},
+\qquad
+p_0(t)=\frac{2K(t)+\sum_{i<j}1/r_{ij}(t)-\sum_i |\mathbf r_i(t)|^2}{3V}.
+$$
+
+Here $p_0(t)$ is the same instantaneous internal virial as the outer sphere's `p0`. Each reflection transfers
+outward normal momentum $2v_n^{\mathrm{in}}$ to the wall in the simulation's unit-mass convention. The impulse
+on the ion points inward, giving the negative sign. The sum includes all reflections since the previous sample
+in the same phase, and $\Delta t$ is the actual simulated duration of that interval. At phase step zero the wall
+term is zero by convention and `pressure` equals $p_0$.
+
+In stationary NVE production the time average of this balance should approach zero. To check it, omit the
+zero-duration initial production row and weight the remaining rows by their simulated interval lengths.
+The internal term is sampled at the end of each interval, so the estimate also depends on the sampling cadence.
+
 ### Pressure in concentric spheres
 
 `--pressure-spheres S` selects $S$ concentric spheres with equally spaced radii
 $r_i/R=(S-i)/S$, for $i=0,\ldots,S-1$. The default is one sphere containing the whole system;
-`--pressure-spheres 0` disables pressure output. For example, `--pressure-spheres 3` uses
+`--pressure-spheres 0` disables the separate sphere CSV. For example, `--pressure-spheres 3` uses
 $R$, $2R/3$, and $R/3$. The radius $R=N^{1/3}$ uses the actual count after BCC initialization.
 
 The JSON metadata contains `pressure_spheres`, the ordered array `pressure_radii_over_R`,
@@ -205,10 +225,10 @@ and `pressure_output`. Pressure is written separately to `<main stem>-pressure<e
 step,p0,p1,p2
 ```
 
-Pressure is calculated and written only during production. The pressure file is opened at the start of production;
+Sphere pressures are calculated and written only during production. The sphere CSV is opened at the start of production;
 it contains one row per production sample, including the initial production state and final state. Its first global
 `step` is `--equil-steps` (zero when equilibration is skipped), with no duplicated phase-boundary row.
-The JSON records `"pressure_phase": "production"`. Benchmark runs do not calculate or write pressure.
+The JSON records `"pressure_phase": "production"` for the sphere CSV. Benchmark runs do not calculate or write pressure.
 
 For each sphere, the instantaneous ionic pressure in units of $\epsilon/r_s^3$ is
 
@@ -230,7 +250,7 @@ Equivalently, the potential term is the virial of forces computed from the selec
 $-\mathbf r_i$. Summing the existing total forces over selected ions would incorrectly include exterior pairs.
 
 The force kernel reuses pair distances on energy-sampling steps. It assigns each pair to the smallest sphere containing
-both ions and sums inward-bin contributions into enclosing spheres. There is no pressure bookkeeping during
+both ions and sums inward-bin contributions into enclosing spheres. The force kernel skips sphere binning during
 equilibration or on unsampled force evaluations. When equilibration is used, one force/energy evaluation at the start of
 production initializes pressure sums for that first sample; subsequent samples reuse their normal force evaluation.
 Tests compare this energy-based result with an independent force virial and check boundary selection, empty spheres,

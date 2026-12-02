@@ -19,8 +19,8 @@ SIMULATION_FIELDS = [
     "background_self_per_ion",
     "electrostatic_per_ion",
     "total_per_ion",
+    "pressure",
     "elapsed_seconds",
-    "force_seconds",
 ]
 BENCHMARK_FIELDS = ["evaluation", "seconds", "distinct_pairs", "pairs_per_second"]
 
@@ -114,6 +114,9 @@ def main():
                 - 5 * float(row["background_self_per_ion"])
             ) / (4 * math.pi)
             assert math.isclose(float(pressure["p0"]), energy_pressure, rel_tol=3e-11, abs_tol=3e-11)
+            assert float(row["pressure"]) <= energy_pressure + 3e-11
+            if int(row["phase_step"]) == 0:
+                assert math.isclose(float(row["pressure"]), energy_pressure, rel_tol=3e-11, abs_tol=3e-11)
             assert all(math.isfinite(float(value)) for value in pressure.values())
         if pressure_reference is not None:
             for expected, row in zip(pressure_reference, pressure_rows, strict=True):
@@ -145,14 +148,14 @@ def main():
             assert math.isclose(float(row["total_per_ion"]), total, abs_tol=1e-13)
         # The phase switch itself changes neither position nor velocity.
         for field in rows[2]:
-            if field not in {"phase", "phase_step", "elapsed_seconds", "force_seconds"}:
+            if field not in {"phase", "phase_step", "elapsed_seconds", "pressure"}:
                 assert math.isclose(float(rows[2][field]), float(rows[3][field]), rel_tol=3e-11, abs_tol=3e-11), field
         if reference is None:
             reference = rows
         else:
             for expected, actual in zip(reference, rows, strict=True):
                 for field in expected:
-                    if field in {"phase", "elapsed_seconds", "force_seconds"}:
+                    if field in {"phase", "elapsed_seconds"}:
                         continue
                     assert math.isclose(float(expected[field]), float(actual[field]), rel_tol=3e-11, abs_tol=3e-11), (
                         field,
@@ -377,7 +380,7 @@ def main():
                 assert reference[0] == actual
                 for expected, row in zip(reference[1], rows, strict=True):
                     for field in SIMULATION_FIELDS:
-                        if field not in {"phase", "elapsed_seconds", "force_seconds"}:
+                        if field not in {"phase", "elapsed_seconds"}:
                             assert math.isclose(
                                 float(expected[field]), float(row[field]), rel_tol=3e-11, abs_tol=3e-11
                             ), field
@@ -412,6 +415,62 @@ def main():
     pressure_rows = read_csv(Path(read_metadata(output)["pressure_output"]), ["step", "p0"])
     assert [int(row["step"]) for row in pressure_rows] == [0, 200]
     assert abs(float(rows[-1]["total_per_ion"]) - float(rows[0]["total_per_ion"])) < 1e-6
+
+    # One BCC ion starts at the origin. Its motion stays on a diameter, so we
+    # can reproduce every impulse with a scalar Verlet step and explicit hits.
+    output = args.work_dir / "wall-virial.csv"
+    dt = 0.25
+    invoke(
+        [
+            "--particles",
+            "1",
+            "--init",
+            "bcc",
+            "--gamma",
+            "0.001",
+            "--friction",
+            "0",
+            "--dt",
+            str(dt),
+            "--equil-steps",
+            "5",
+            "--steps",
+            "7",
+            "--sample-every",
+            "3",
+            "--pressure-spheres",
+            "0",
+            "--output",
+            str(output),
+            "--overwrite",
+        ],
+        ranks=2,
+    )
+    rows = read_csv(output, SIMULATION_FIELDS)
+    position = 0.0
+    velocity = math.sqrt(2 * float(rows[0]["kinetic_per_ion"]))
+    previous_step = 0
+    multiple_hits = False
+    for row in rows:
+        step = int(row["step"])
+        impulse = 0.0
+        for _ in range(step - previous_step):
+            velocity -= position * dt / 2
+            position += velocity * dt
+            hits = 0
+            while abs(position) > 1:
+                position = math.copysign(2.0, position) - position
+                impulse += 2 * abs(velocity)
+                velocity = -velocity
+                hits += 1
+            multiple_hits |= hits > 1
+            velocity -= position * dt / 2
+        duration = (step - previous_step) * dt
+        wall_virial = -impulse / duration if duration else 0.0
+        expected = (velocity**2 - position**2 + wall_virial) / (4 * math.pi)
+        assert math.isclose(float(row["pressure"]), expected, rel_tol=1e-11, abs_tol=1e-11), (row, expected)
+        previous_step = step
+    assert multiple_hits
 
     output = args.work_dir / "benchmark.csv"
     invoke(
