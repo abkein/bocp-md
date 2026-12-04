@@ -23,7 +23,7 @@
       ...
     }@inputs:
     {
-      overlays.default = prev: final: {
+      overlays.default = final: prev: {
         bocp = final.callPackage ./bocp.nix {
           nativeArch = true;
           fastMath = true;

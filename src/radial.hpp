@@ -16,6 +16,22 @@ namespace bocp {
 
   RadialGrid width_grid(const double limit, const double dr);
   RadialGrid density_grid(const double radius, const std::size_t bins);
+  // Return the first enclosing shell in center-to-wall order. The outermost
+  // shell contains all remaining confined ions. Requires at least one shell.
+  template <class SquaredEdge>
+  std::size_t enclosing_shell(const double r2, const std::size_t bins,
+                              const SquaredEdge& squared_edge) noexcept(noexcept(squared_edge(std::size_t{}))) {
+    std::size_t first = 0, last = bins - 1;
+    while (first < last) {
+      const auto mid = first + (last - first) / 2;
+      if (r2 <= squared_edge(mid)) {
+        last = mid;
+      } else {
+        first = mid + 1;
+      }
+    }
+    return first;
+  }
   void extend_pair_grid(RadialGrid& grid, const double farthest);
   double farthest_pair_distance(const Vectors& positions) noexcept(true);
 

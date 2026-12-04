@@ -62,6 +62,7 @@ in
       enable = true;
       package = clang-tools;
       configFile = ./.clang-tidy;
+      quiet = false;
       # A string keeps the local build directory out of the Nix inputs.
       compileCommandsPath = "build";
       # Apply tidy fixes before clang-format formats the resulting code.
@@ -126,6 +127,8 @@ in
 
   settings.formatter = {
     nixfmt.options = [ "--verify" ];
+
+    clang-tidy.options = [ "--warnings-as-errors=*" ];
 
     yamllint.options = [ "--strict" ];
 
