@@ -2,8 +2,8 @@
 
 C++23 molecular dynamics for ions in a reflecting sphere with a uniform neutralizing background, based on the BOCP model
 in [bocp.tex](bocp.tex). MPI distributes exact Coulomb pair evaluations across nodes; OpenMP distributes them across
-threads. This version writes scalar diagnostics and supports force benchmarks. It does not write restart checkpoints or
-trajectories.
+threads. The `bocp` driver writes scalar diagnostics and optional BP5 trajectories. The `bocp-analyze` utility
+computes radial distributions and concentric-sphere pressures from saved frames.
 
 ## Physical model
 
@@ -84,8 +84,8 @@ ctest --test-dir /home/kein/codex-files/bocp-md/build --output-on-failure
 
 On the cluster, load its C++ compiler, CMake, and MPI modules, then use the same CMake commands with a persistent build
 path available there. Select its wrapper explicitly if necessary with `-DCMAKE_CXX_COMPILER=mpicxx`. Python 3.10+ is
-needed only for the tests; `-DBUILD_TESTING=OFF` builds just the program. The build also requires nlohmann/json with its
-CMake package configuration (`nlohmann_json`); the Nix package and development shell provide it. Always launch with the
+needed only for tests. The two executables require nlohmann/json and ADIOS2 with its C++ BP5 engine. The Nix package
+and development shell provide both libraries. Always launch with the
 MPI installation against which the executable was linked. The core requests `MPI_THREAD_FUNNELED`, with all MPI calls
 on the main thread.
 
@@ -145,8 +145,7 @@ OpenMP runtime's thread count. Particle count, coupling, timestep, equilibration
 required for simulations. `bocp --help` lists all options.
 
 The output directory must already exist. Existing output is preserved unless `--overwrite` is explicitly supplied.
-The stream writer checks `std::filesystem::exists()` before opening, so this is not an atomic reservation against a
-second process using the same filename. Use separate output paths for concurrent jobs.
+Each output file or dataset is reserved individually. Use separate output paths for concurrent jobs.
 Errors terminate the MPI job; partial output may remain. The executable does not resume interrupted work.
 
 To initialize a shifted BCC sphere, add `--init bcc --bcc-dx 0.125 --bcc-dy 0.25 --bcc-dz 0.375`.
@@ -155,15 +154,15 @@ uniform initialization.
 
 ## Output
 
-Each run writes metadata to a separate JSON file beside the main CSV, replacing its extension with `.json`
-(for example, `--output runs/example.csv` produces `runs/example.json`; an extensionless `runs/example` also produces
-`runs/example.json`). This applies to simulations and benchmarks. The JSON retains the former comment-header keys
-for units, run parameters, seed, thread layout, memory requirements, initialization, and pressure settings. Numeric
-values are JSON numbers, flags are booleans, and `pressure_radii_over_R` is an array of numbers.
+Each run writes metadata to a separate JSON file beside the main CSV, replacing its extension with `.json` (for example,
+`--output runs/example.csv` produces `runs/example.json`; an extensionless `runs/example` also produces
+`runs/example.json`). This applies to simulations and benchmarks. The JSON records units, run parameters, seed, thread
+layout, memory requirements, initialization, and trajectory settings (`dump_every`, `dump_output`, and
+`dump_equilibration`).
 
 Metadata is written after initialization, before the first force evaluation. On successful completion, the JSON is
 updated with the total `elapsed_seconds`. All output paths must identify different files; `--overwrite` applies to
-the JSON and both CSV files, and existing paths are checked before any file is opened.
+the JSON, main CSV, and trajectory. Existing output paths are checked before any file is opened.
 
 CSV files contain only a column header and data rows, without `#` comments or a footer. The main simulation CSV columns
 are:
@@ -187,8 +186,7 @@ energy is accumulated during the existing force evaluation, so sampling does not
 energy reductions use compensated accumulation between SIMD rows, threads, and MPI ranks.
 
 The excess energies from the article can be reconstructed as $u_{p\mathrm{ex}} = u_p-u_c$ and
-$u_{b\mathrm{ex}} = u_b+2u_c$. Radial profiles, uncertainty estimates, and finite-size extrapolation are
-outside this minimal version.
+$u_{b\mathrm{ex}} = u_b+2u_c$. Use the offline analyzer below for radial profiles.
 
 ### Whole-system pressure
 
@@ -210,25 +208,57 @@ In stationary NVE production the time average of this balance should approach ze
 zero-duration initial production row and weight the remaining rows by their simulated interval lengths.
 The internal term is sampled at the end of each interval, so the estimate also depends on the sampling cadence.
 
-### Pressure in concentric spheres
+### Saving and analyzing trajectories
 
-Sphere pressure calculations and their separate CSV are disabled by default (`--pressure-spheres 0`).
-Pass `--pressure-spheres S` with $S>0$ to sample $S$ concentric spheres with equally spaced radii
-$r_i/R=(S-i)/S$, for $i=0,\ldots,S-1$. For example, `--pressure-spheres 3` uses
-$R$, $2R/3$, and $R/3$. The radius $R=N^{1/3}$ uses the actual count after BCC initialization.
+Add `--dump-every K` to a simulation to write an ADIOS2 BP5 dataset beside the CSV. This run saves a frame every 100
+production steps.
 
-The JSON metadata contains `pressure_spheres`, the ordered array `pressure_radii_over_R`,
-and `pressure_output`. Pressure is written separately to `<main stem>-pressure<extension>`
-(for example, `bocp-pressure.csv`), or the path given by `--pressure-output`. Its format is:
-
-```csv
-step,p0,p1,p2
+```sh
+bocp --particles 1000 --gamma 10 --dt 0.01 --equil-steps 1000 --steps 10000 \
+    --sample-every 20 --dump-every 100 --output run.csv
+bocp-analyze run.bp --radial-dr 0.05
+mpiexec -n 4 bocp-analyze run.bp --pressure-spheres 3
 ```
 
-Sphere pressures are calculated and written only during production. The sphere CSV is opened at the start of production;
-it contains one row per production sample, including the initial production state and final state. Its first global
-`step` is `--equil-steps` (zero when equilibration is skipped), with no duplicated phase-boundary row.
-The JSON records `"pressure_phase": "production"` for the sphere CSV. Benchmark runs do not calculate or write pressure.
+The dump stride is independent of the scalar sample interval. The trajectory contains production step zero,
+every Kth production step, and the final state exactly once. Add `--dump-equilibration` to include initial and
+intermediate equilibration frames. The shared boundary belongs to production. Set `--dump-output PATH` to choose
+the BP dataset directory. Without a dump stride the driver writes only scalar output and metadata.
+
+Schema version 1 records `bocp_trajectory_version`, `units`, the actual `particles` count, `radius`, and `dt` as
+attributes. Each frame has global `step`, `phase_step`, `phase` (0 for equilibration and 1 for production), and `time`.
+The `position`, `velocity`, and conservative `force` arrays are float64 with shape `[3, particles]`, in x, y, z
+component order with stable ion indices. Frames capture the completed integration step, including the final kick and
+any thermostat update. Each frame costs about 72 bytes per ion before metadata. `cumulative_wall_impulse` measures
+the total outward normal momentum delivered to the wall since the start of the run. Subtract the values at two
+frames to obtain the impulse over their interval.
+
+The analyzer reads production frames by default. Use inclusive `--first-step` and `--last-step` bounds to select a
+window in global MD steps. `--include-equilibration` includes saved equilibration frames in radial profiles. MPI
+ranks process different frames and per-frame output follows increasing step order. Both analyses can run in one
+invocation.
+
+### Radial distributions
+
+`--radial-dr WIDTH` writes `<trajectory stem>-radial.csv` with columns `r_lo,r_hi,f_p,f_c`. Set `--radial-output PATH`
+to change the filename. In each frame the analyzer counts distances from the system center for $f_c$. For $f_p$, it
+selects the ion closest to the center anew and counts distances to every other ion, as in the paper. Ties use the
+lowest ion index. Distances use the simulation's ion-sphere radius units.
+
+The normalized mean for a shell $(a,b]$ is its mean count divided by $b^3-a^3$, with equal weight per selected frame.
+The first shell includes the origin. A shell ends exactly at the wall radius $R$, shortening that shell if needed.
+Shells resume at $R$ and extend through the last occupied pair shell. Over the reported bins,
+$\sum f_c(b^3-a^3)=N$ and $\sum f_p(b^3-a^3)=N-1$. Add `--radial-counts PATH` for integer per-frame counts with
+columns `step,r_lo,r_hi,n_p,n_c`. Trailing pair shells beyond each frame's last occupied shell have zero counts and
+are omitted. The mean includes these zeros.
+
+### Pressure in concentric spheres
+
+Pass `--pressure-spheres S` to `bocp-analyze` to calculate $S>0$ concentric pressures at saved production steps.
+The radii are $r_i/R=(S-i)/S$ for $i=0,\ldots,S-1$, using the actual particle count after initialization.
+The default output is `<trajectory stem>-pressure.csv`. Use `--pressure-output PATH` to override it.
+For three spheres the header is `step,p0,p1,p2`. To reproduce the former online sampling schedule, specify
+`--dump-every` equal to the old `--sample-every` and run the analyzer on the resulting trajectory.
 
 For each sphere, the instantaneous ionic pressure in units of $\epsilon/r_s^3$ is
 
@@ -249,12 +279,9 @@ As requested here, its global-temperature ideal term is replaced by the local ve
 Equivalently, the potential term is the virial of forces computed from the selected ions plus the background force
 $-\mathbf r_i$. Summing the existing total forces over selected ions would incorrectly include exterior pairs.
 
-The force kernel reuses pair distances on energy-sampling steps. It assigns each pair to the smallest sphere containing
-both ions and sums inward-bin contributions into enclosing spheres. The force kernel skips sphere binning during
-equilibration or on unsampled force evaluations. When equilibration is used, one force/energy evaluation at the start of
-production initializes pressure sums for that first sample; subsequent samples reuse their normal force evaluation.
-Tests compare this energy-based result with an independent force virial and check boundary selection, empty spheres,
-exterior-ion exclusion, and MPI/thread agreement.
+For the outer sphere the analyzer uses the equivalent full virial $\sum_i \mathbf r_i\cdot\mathbf F_i$ from the
+saved conservative forces. For the inner spheres it evaluates each eligible pair once and adds its energy to the
+smallest sphere containing both ions. Summing from smaller to larger spheres then gives every enclosed virial.
 
 ## Four-node benchmarks
 

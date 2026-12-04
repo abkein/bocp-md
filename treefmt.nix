@@ -203,6 +203,7 @@ in
       ];
       buildInputs = [
         pkgs.mpi
+        pkgs.adios2
         pkgs.nlohmann_json
         llvm.openmp
       ];

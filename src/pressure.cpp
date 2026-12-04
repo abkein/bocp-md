@@ -2,22 +2,22 @@
 #include "build_options.hpp"
 #include "core.hpp"
 
+#include <algorithm>
 #include <climits>
-#include <cmath>
 #include <cstddef>
 #include <numbers>
+#include <omp.h>
 #include <span>
 #include <stdexcept>
 #include <vector>
 
 namespace bocp {
-  std::vector<PressureSphere> make_pressure_spheres(const std::size_t particles, const std::size_t count) {
-    if (particles == 0 || count > static_cast<std::size_t>(INT_MAX)) {
-      throw std::invalid_argument("Pressure spheres require positive particle count and at most INT_MAX spheres");
+  std::vector<PressureSphere> make_pressure_spheres(const double radius, const std::size_t count) {
+    if (!(radius > 0) || count > static_cast<std::size_t>(INT_MAX)) {
+      throw std::invalid_argument("Pressure spheres require positive radius and at most INT_MAX spheres");
     }
     std::vector<PressureSphere> spheres;
     spheres.reserve(count);
-    const double radius = std::cbrt(static_cast<double>(particles));
     for (std::size_t i = 0; i < count; ++i) {
       const double fraction = static_cast<double>(count - i) / static_cast<double>(count);
       const double r        = radius * fraction;
@@ -40,27 +40,57 @@ namespace bocp {
     return inner;
   }
 
-  std::vector<double> sphere_pressures(const State& state, const std::span<const PressureSphere> spheres,
-                                       const std::span<const double> pair_energies) {
-    if (spheres.size() != pair_energies.size()) { throw std::invalid_argument("Pressure sphere/energy sizes differ"); }
+  std::vector<double> sphere_pressures(const State& state, const std::span<const PressureSphere> spheres) {
     std::vector<double> pressures(spheres.size());
     if (spheres.empty()) { return pressures; }
-    std::vector<Sum> kinetic_bins(spheres.size()), radial_bins(spheres.size());
+
+    struct Member {
+      std::size_t ion, sphere;
+    };
+    std::vector<Member> interior;
+    std::vector<Sum> bins(spheres.size());
+    Sum full;
     for (std::size_t i = 0; i < state.position.size(); ++i) {
       const auto p = state.position.get(i), v = state.velocity.get(i);
+      const double v2 = dot(v, v);
+      full.add(v2 + dot(p, state.force.get(i)));
       const auto inner = innermost_pressure_sphere(p, spheres);
-      kinetic_bins[inner].add(dot(v, v));
-      radial_bins[inner].add(dot(p, p));
+      if (inner > 0) {
+        interior.push_back({.ion = i, .sphere = inner});
+        bins[inner].add(v2 - dot(p, p));
+      }
     }
-    Sum kinetic, radial;
-    for (std::size_t s = spheres.size(); s-- > 0;) {
-      kinetic.add(kinetic_bins[s].value());
-      radial.add(radial_bins[s].value());
-      // ocp-framework's internal-pair/background virial, with the requested
-      // local kinetic moment instead of its global-temperature ideal term.
-      pressures[s] = (kinetic.value() + pair_energies[s] - radial.value()) / (3.0 * spheres[s].volume);
-      if (!finite_or_unchecked(pressures[s])) { throw std::runtime_error("Nonfinite sphere pressure"); }
+    pressures[0] = full.value() / (3.0 * spheres[0].volume);
+    if (interior.size() > 1) {
+      const int threads = std::min(omp_get_max_threads(), static_cast<int>(interior.size()));
+      std::vector<std::vector<Sum>> pair_bins(threads, std::vector<Sum>(spheres.size()));
+      int invalid = 0;
+      #pragma omp parallel for default(none) shared(pair_bins, interior, state) num_threads(threads) schedule(static, 1) reduction(| : invalid)
+      for (std::size_t a = 0; a < interior.size(); ++a) {
+        auto& local           = pair_bins[omp_get_thread_num()];
+        const auto [i, inner] = interior[a];
+        const auto p          = state.position.get(i);
+        for (auto b = a + 1; b < interior.size(); ++b) {
+          const auto [j, other] = interior[b];
+          const double distance = norm(p - state.position.get(j));
+          if (distance > 0) {
+            local[std::min(inner, other)].add(1.0 / distance);
+          } else {
+            invalid = 1;
+          }
+        }
+      }
+      if (invalid != 0) { throw std::runtime_error("Coincident ions in trajectory"); }
+      for (const auto& local : pair_bins) {
+        for (std::size_t s = 1; s < spheres.size(); ++s) { bins[s].add(local[s].value()); }
+      }
     }
+    Sum enclosed;
+    for (std::size_t s = spheres.size(); s-- > 1;) {
+      enclosed.add(bins[s].value());
+      pressures[s] = enclosed.value() / (3.0 * spheres[s].volume);
+    }
+    if (!std::ranges::all_of(pressures, finite_binary64)) { throw std::runtime_error("Nonfinite sphere pressure"); }
     return pressures;
   }
 }    // namespace bocp

@@ -1,8 +1,8 @@
 #include "config.hpp"
 #include "build_options.hpp"
+#include "cli.hpp"
 #include "core.hpp"
 
-#include <charconv>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -12,26 +12,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 
 namespace bocp {
-  namespace {
-    template <typename T>
-    T number(const std::string_view text, const std::string& option) {
-      T value{};
-      const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-      if (error != std::errc{} || end != text.data() + text.size()) {
-        throw std::invalid_argument("Invalid value for " + option + ": " + std::string(text));
-      }
-      return value;
-    }
-
-    bool same_file(const std::string& first, const std::string& second) {
-      return std::filesystem::weakly_canonical(first) == std::filesystem::weakly_canonical(second)
-          || (std::filesystem::exists(first) && std::filesystem::exists(second) && std::filesystem::equivalent(first, second));
-    }
-  }    // namespace
-
   Config parse_config(const int argc, char** argv) {
     Config c;
     std::set<std::string> seen;
@@ -50,11 +32,19 @@ namespace bocp {
         c.overwrite = true;
         continue;
       }
+      if (option == "--pressure-spheres" || option == "--pressure-output") {
+        throw std::invalid_argument(option
+                                    + " moved to bocp-analyze. Save frames with --dump-every K, then run bocp-analyze RUN.bp --pressure-spheres S");
+      }
+      if (option == "--dump-equilibration") {
+        c.dump_equilibration = true;
+        continue;
+      }
       const bool known = option == "--particles" || option == "--gamma" || option == "--dt" || option == "--equil-steps" || option == "--steps"
                       || option == "--seed" || option == "--friction" || option == "--sample-every" || option == "--output" || option == "--threads"
                       || option == "--benchmark-repeats" || option == "--init" || option == "--min-distance" || option == "--max-tries"
-                      || option == "--bcc-dx" || option == "--bcc-dy" || option == "--bcc-dz" || option == "--pressure-spheres"
-                      || option == "--pressure-output";
+                      || option == "--bcc-dx" || option == "--bcc-dy" || option == "--bcc-dz" || option == "--dump-every"
+                      || option == "--dump-output";
       if (!known) { throw std::invalid_argument("Unknown option: " + option); }
       if (++i == argc) { throw std::invalid_argument("Missing value for " + option); }
       const std::string_view value(argv[i]);
@@ -96,10 +86,10 @@ namespace bocp {
         c.initialization.bcc_offset.y = number<double>(value, option);
       } else if (option == "--bcc-dz") {
         c.initialization.bcc_offset.z = number<double>(value, option);
-      } else if (option == "--pressure-spheres") {
-        c.pressure_spheres = number<std::size_t>(value, option);
-      } else if (option == "--pressure-output") {
-        c.pressure_output = std::string(value);
+      } else if (option == "--dump-every") {
+        c.dump_every = number<std::uint64_t>(value, option);
+      } else if (option == "--dump-output") {
+        c.dump_output = std::string(value);
       } else {
         c.output = std::string(value);
       }
@@ -133,22 +123,18 @@ namespace bocp {
     if (c.output.empty()) { throw std::invalid_argument("--output cannot be empty"); }
     const std::filesystem::path main_path(c.output);
     c.metadata_output = std::filesystem::path(main_path).replace_extension(".json").string();
-    if (same_file(c.output, c.metadata_output)) {
-      throw std::invalid_argument("Main and metadata output paths must be different files (metadata uses <output stem>.json)");
+    require_distinct_paths(c.output, c.metadata_output);
+    if (seen.contains("--dump-every") && (c.benchmark || c.dump_every == 0)) {
+      throw std::invalid_argument("--dump-every requires a positive stride and a simulation run");
     }
-    if (c.pressure_spheres > static_cast<std::size_t>(INT_MAX)) { throw std::invalid_argument("--pressure-spheres must be between 0 and INT_MAX"); }
-    if (c.benchmark && (seen.contains("--pressure-spheres") || seen.contains("--pressure-output"))) {
-      throw std::invalid_argument("Pressure output is available only for simulation runs");
+    if ((seen.contains("--dump-output") || c.dump_equilibration) && (c.dump_every == 0U)) {
+      throw std::invalid_argument("--dump-output and --dump-equilibration require --dump-every");
     }
-    if (seen.contains("--pressure-output") && (c.pressure_output.empty() || c.pressure_spheres == 0)) {
-      throw std::invalid_argument("--pressure-output requires a nonempty path and positive --pressure-spheres");
-    }
-    if (c.pressure_spheres > 0 && c.pressure_output.empty()) {
-      const auto extension = main_path.has_extension() ? main_path.extension().string() : ".csv";
-      c.pressure_output    = (main_path.parent_path() / (main_path.stem().string() + "-pressure" + extension)).string();
-    }
-    if (c.pressure_spheres > 0 && (same_file(c.output, c.pressure_output) || same_file(c.metadata_output, c.pressure_output))) {
-      throw std::invalid_argument("Main, metadata, and pressure output paths must be different files");
+    if (c.dump_every != 0U) {
+      if (!seen.contains("--dump-output")) { c.dump_output = std::filesystem::path(main_path).replace_extension(".bp").string(); }
+      if (c.dump_output.empty()) { throw std::invalid_argument("--dump-output requires a nonempty path"); }
+      require_distinct_paths(c.output, c.dump_output);
+      require_distinct_paths(c.metadata_output, c.dump_output);
     }
     if (!(c.initialization.min_distance >= 0.0) || !finite_or_unchecked(c.initialization.min_distance)) {
       throw std::invalid_argument("--min-distance must be finite and nonnegative");
@@ -193,15 +179,16 @@ Options:
   --sample-every K        Sample interval within each phase (default 100)
   --threads T            OpenMP threads per rank (default OMP_NUM_THREADS/runtime)
   --output PATH          CSV output (default bocp.csv); metadata in <output stem>.json
-  --pressure-spheres S   Sample S spheres with radii R, (S-1)R/S, ..., R/S (default 0, disabled)
-  --pressure-output PATH Sphere CSV path for S > 0 (default <output stem>-pressure<extension>)
+  --dump-every K         Save a BP5 frame every K production steps (default off)
+  --dump-output PATH     Trajectory dataset (default <output stem>.bp)
+  --dump-equilibration   Include equilibration frames at the same stride
   --overwrite            Explicitly permit replacement of existing output
   --benchmark            Time force evaluations of a fixed random configuration
   --benchmark-repeats K  Timed evaluations, after one warmup (default 3)
   --help, -h             Show this help
 
 Initial state, phase boundaries and final state are always sampled.
-No checkpoints or trajectories are written. Use --help with mpiexec or directly.
+Analyze trajectories with bocp-analyze. Use --help with mpiexec or directly.
 )";
   }
 }    // namespace bocp

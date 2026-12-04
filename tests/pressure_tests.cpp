@@ -53,24 +53,16 @@ namespace {
     bocp::State state(n);
     const double radius = std::cbrt(static_cast<double>(n));
     bocp::initialize(state, radius, 0.7, 19);
-    bocp::ForceCalculator ordinary(n, MPI_COMM_WORLD, 1);
-    const double original_energy = ordinary.evaluate(state, true);
-    const auto original_force    = state.force.data();
     for (const int threads : {1, 3}) {
+      omp_set_num_threads(threads);
+      bocp::ForceCalculator force(n, MPI_COMM_WORLD, threads);
+      const double energy = force.evaluate(state, true);
       for (const std::size_t count : {1U, 2U, 3U, 7U}) {
-        bocp::ForceCalculator force(n, MPI_COMM_WORLD, threads, count);
-        const auto dormant = force.pressure_pair_energies();
-        close(force.evaluate(state, true, false), original_energy, "Disabling pressure changed the pair energy");
-        require(force.pressure_pair_energies() == dormant, "Pressure was accumulated while disabled");
-        const double energy = force.evaluate(state, true);
-        close(energy, original_energy, "Pressure sampling changed the pair energy");
-        for (std::size_t k = 0; k < original_force.size(); ++k) {
-          close(state.force.data()[k], original_force[k], "Pressure sampling changed the force");
-        }
-        const auto p = bocp::sphere_pressures(state, force.pressure_spheres(), force.pressure_pair_energies());
+        const auto spheres = bocp::make_pressure_spheres(radius, count);
+        const auto p       = bocp::sphere_pressures(state, spheres);
         for (std::size_t s = 0; s < count; ++s) {
           const double fraction = static_cast<double>(count - s) / static_cast<double>(count);
-          close(force.pressure_spheres()[s].radius_fraction, fraction, "Sphere radius sequence");
+          close(spheres[s].radius_fraction, fraction, "Sphere radius sequence");
           close(p[s], reference_pressure(state, radius * fraction), "Sphere energy pressure differs from force virial");
         }
         const auto o = bocp::observe(state, energy);
@@ -78,12 +70,6 @@ namespace {
         const double density = 3.0 / (4.0 * std::numbers::pi);
         close(p[0], density * (2.0 * o.kinetic + o.pair - 2.0 * o.background - 5.0 * o.background_self) / 3.0,
               "Whole-system pressure does not match the main energy diagnostics");
-        // Force-only steps must not corrupt the cached sampled pair energies.
-        const auto cached = force.pressure_pair_energies();
-        force.evaluate(state, false);
-        require(cached == force.pressure_pair_energies(), "Force-only evaluation changed pressure samples");
-        force.evaluate(state, true, false);
-        require(cached == force.pressure_pair_energies(), "Energy-only evaluation changed pressure samples");
       }
     }
   }
@@ -96,9 +82,10 @@ namespace {
       state.position.set(i, positions[i]);
       state.velocity.set(i, {.x = 0.1 * static_cast<double>(i + 1)});
     }
-    bocp::ForceCalculator force(8, MPI_COMM_WORLD, 2, 32);
+    const auto spheres = bocp::make_pressure_spheres(2.0, 32);
+    bocp::ForceCalculator force(8, MPI_COMM_WORLD, 2);
     force.evaluate(state, true);
-    const auto p = bocp::sphere_pressures(state, force.pressure_spheres(), force.pressure_pair_energies());
+    const auto p = bocp::sphere_pressures(state, spheres);
     for (std::size_t s = 0; s < p.size(); ++s) {
       close(p[s], reference_pressure(state, 2.0 * static_cast<double>(32 - s) / 32.0), "Boundary or empty-sphere pressure");
     }
@@ -107,12 +94,9 @@ namespace {
     state.position.set(2, {.y = -1.8});
     state.velocity.set(2, {.x = 1000});
     force.evaluate(state, true);
-    const auto changed = bocp::sphere_pressures(state, force.pressure_spheres(), force.pressure_pair_energies());
+    const auto changed = bocp::sphere_pressures(state, spheres);
     for (std::size_t s = 16; s < p.size(); ++s) { close(changed[s], p[s], "Exterior ion leaked into inner-sphere pressure"); }
     require(changed[0] != p[0], "Exterior-ion test must change the whole-system pressure");
-    bocp::ForceCalculator disabled(8, MPI_COMM_WORLD, 2);
-    disabled.evaluate(state, true);
-    require(bocp::sphere_pressures(state, disabled.pressure_spheres(), disabled.pressure_pair_energies()).empty(), "Disabled pressure output");
   }
 }    // namespace
 

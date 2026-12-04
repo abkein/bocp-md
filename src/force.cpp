@@ -1,30 +1,19 @@
 #include "force.hpp"
 #include "build_options.hpp"
 #include "core.hpp"
-#include "pressure.hpp"
+#include "mpi.hpp"
 
 #include <algorithm>
-#include <array>
 #include <climits>
 #include <cmath>
 #include <cstddef>
 #include <mpi.h>
 #include <omp.h>
 #include <stdexcept>
-#include <string>
 #include <utility>
 #include <vector>
 
 namespace bocp {
-
-  void mpi_check(const int result, const char* operation) {
-    if (result == MPI_SUCCESS) { return; }
-    std::array<char, MPI_MAX_ERROR_STRING> message{};
-    // char message[MPI_MAX_ERROR_STRING];
-    int length = 0;
-    MPI_Error_string(result, message.data(), &length);
-    throw std::runtime_error(std::string(operation) + ": " + std::string(message.data(), length));
-  }
 
   std::pair<std::size_t, std::size_t> tile_coordinates(const std::size_t index, const std::size_t blocks) noexcept(true) {
     const auto prefix = [blocks](std::size_t row) {
@@ -42,7 +31,7 @@ namespace bocp {
     return {low, low + index - prefix(low)};
   }
 
-  ForceCalculator::ForceCalculator(const std::size_t n, MPI_Comm communicator, const int threads, const std::size_t pressure_count) :
+  ForceCalculator::ForceCalculator(const std::size_t n, MPI_Comm communicator, const int threads) :
       n_(n), communicator_(communicator), threads_(threads) {
     if (n == 0 || n > static_cast<std::size_t>(INT_MAX / 3) || threads < 1) { throw std::invalid_argument("Unsupported particle or thread count"); }
     mpi_check(MPI_Comm_rank(communicator_, &rank_), "MPI_Comm_rank");
@@ -50,60 +39,41 @@ namespace bocp {
     scratch_.reserve(threads);
     for (int t = 0; t < threads; ++t) { scratch_.emplace_back(n); }
     energies_.resize(threads);
-    pressure_spheres_ = make_pressure_spheres(n, pressure_count);
-    pressure_pairs_.resize(pressure_count);
-    if (pressure_count > 1) {
-      innermost_.resize(n);
-      pressure_bins_.resize(threads, std::vector<Sum>(pressure_count));
-    }
   }
 
   std::size_t ForceCalculator::scratch_bytes() const noexcept(true) {
     return 3 * n_ * sizeof(double) * static_cast<std::size_t>(threads_);
   }
 
-  template <bool Energy, bool Pressure>
+  template <bool Energy>
   double ForceCalculator::compute(State& state) {
-    static_assert(!Pressure || Energy);
     const double start = MPI_Wtime();
     // Name the data used by OpenMP regions explicitly instead of implicitly
     // accessing the calculator through this.
     const auto n      = n_;
     const int threads = threads_, rank = rank_, ranks = ranks_;
-    auto& scratch           = scratch_;
-    auto& energies          = energies_;
-    auto& pressure_bins     = pressure_bins_;
-    const auto sphere_count = pressure_spheres_.size();
-    const auto* spheres     = pressure_spheres_.data();
-    auto* innermost         = innermost_.data();
-    const auto blocks       = (n + tile_size - 1) / tile_size;
-    const auto tiles        = blocks * (blocks + 1) / 2;
-    const auto local_tiles  = std::cmp_greater(tiles, rank) ? (tiles - 1 - rank) / ranks + 1 : 0;
-    const auto* px          = state.position.x();
-    const auto* py          = state.position.y();
-    const auto* pz          = state.position.z();
-    int invalid             = 0;
+    auto& scratch          = scratch_;
+    auto& energies         = energies_;
+    const auto blocks      = (n + tile_size - 1) / tile_size;
+    const auto tiles       = blocks * (blocks + 1) / 2;
+    const auto local_tiles = std::cmp_greater(tiles, rank) ? (tiles - 1 - rank) / ranks + 1 : 0;
+    const auto* px         = state.position.x();
+    const auto* py         = state.position.y();
+    const auto* pz         = state.position.z();
+    int invalid            = 0;
     std::ranges::fill(energies.begin(), energies.end(), 0.0);
-    if constexpr (Pressure) {
-      #pragma omp parallel for default(none) shared(state) firstprivate(n, spheres, sphere_count, innermost) num_threads(threads) schedule(static)
-      for (std::size_t i = 0; i < n; ++i) { innermost[i] = innermost_pressure_sphere(state.position.get(i), {spheres, sphere_count}); }
-      for (auto& bins : pressure_bins) { std::ranges::fill(bins, Sum{}); }
-    }
     // Clear even unused buffers if an OpenMP runtime supplies fewer threads.
     #pragma omp parallel for default(none) shared(scratch) firstprivate(threads) num_threads(threads) schedule(static)
     for (int t = 0; t < threads; ++t) { std::fill(scratch[t].data().begin(), scratch[t].data().end(), 0.0); }
 
-    #pragma omp parallel default(none) shared(scratch, energies, pressure_bins) \
-        firstprivate(n, rank, ranks, blocks, local_tiles, px, py, pz, innermost) num_threads(threads) reduction(| : invalid)
+    #pragma omp parallel default(none) shared(scratch, energies) firstprivate(n, rank, ranks, blocks, local_tiles, px, py, pz) num_threads(threads) \
+        reduction(| : invalid)
     {
       const int thread = omp_get_thread_num();
       auto* fx         = scratch[thread].x();
       auto* fy         = scratch[thread].y();
       auto* fz         = scratch[thread].z();
       Sum energy;    //NOLINT(misc-const-correctness)
-      // Written by the SIMD loop in Pressure=true instantiations.
-      std::array<double, tile_size> inverse_distances{};    // NOLINT(misc-const-correctness)
-
       #pragma omp for schedule(static)
       for (std::size_t local = 0; local < local_tiles; ++local) {
         const auto [row, column] = tile_coordinates(rank + local * ranks, blocks);
@@ -135,23 +105,11 @@ namespace bocp {
             fy[j] -= y;
             fz[j] -= z;
             if constexpr (Energy) { e += inverse; }
-            if constexpr (Pressure) { inverse_distances[j - j_start] = inverse; }
           }
           fx[i] += sx;
           fy[i] += sy;
           fz[i] += sz;
           if constexpr (Energy) { energy.add(e); }
-          if constexpr (Pressure) {
-            // Scatter outside the SIMD loop: several lanes may share a bin.
-            // An internal pair contributes once to its smallest common sphere;
-            // a suffix sum later includes it in every enclosing sphere.
-            if (innermost[i] > 0) {
-              for (auto j = j_start; j < j_end; ++j) {
-                const auto common = std::min(innermost[i], innermost[j]);
-                if (common > 0) { pressure_bins[thread][common].add(inverse_distances[j - j_start]); }
-              }
-            }
-          }
           invalid |= bad_pair;
         }
       }
@@ -192,33 +150,16 @@ namespace bocp {
       for (double const e : rank_energies) { total.add(e); }
       pair_energy = total.value();
       if (!finite_or_unchecked(pair_energy)) { throw std::runtime_error("Nonfinite pair energy"); }
-      if constexpr (Pressure) {
-        for (std::size_t s = 1; s < sphere_count; ++s) {
-          Sum bin;
-          for (const auto& bins : pressure_bins) { bin.add(bins[s].value()); }
-          pressure_pairs_[s] = bin.value();
-        }
-        mpi_check_hot(MPI_Allreduce(MPI_IN_PLACE, pressure_pairs_.data() + 1, static_cast<int>(sphere_count - 1), MPI_DOUBLE, MPI_SUM, communicator_),
-                      "MPI_Allreduce(pressure pair energies)");
-        Sum enclosed;
-        for (std::size_t s = sphere_count; s-- > 1;) {
-          enclosed.add(pressure_pairs_[s]);
-          pressure_pairs_[s] = enclosed.value();
-        }
-      }
     }
     last_seconds_ = MPI_Wtime() - start;
     return pair_energy;
   }
 
-  double ForceCalculator::evaluate(State& state, const bool energy, const bool pressure) {
+  double ForceCalculator::evaluate(State& state, const bool energy) {
     if (state.position.size() != n_ || state.velocity.size() != n_ || state.force.size() != n_) {
       throw std::invalid_argument("Force calculator and particle state sizes differ");
     }
-    if (!energy) { return compute<false, false>(state); }
-    const double pair_energy = pressure && pressure_spheres_.size() > 1 ? compute<true, true>(state) : compute<true, false>(state);
-    if (pressure && !pressure_pairs_.empty()) { pressure_pairs_[0] = pair_energy; }
-    return pair_energy;
+    return energy ? compute<true>(state) : compute<false>(state);
   }
 
 }    // namespace bocp

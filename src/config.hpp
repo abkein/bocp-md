@@ -15,8 +15,9 @@ namespace bocp {
     bool benchmark{}, overwrite{}, help{};
     std::string output = "bocp.csv";
     std::string metadata_output;
-    std::size_t pressure_spheres{};
-    std::string pressure_output;
+    std::uint64_t dump_every{};
+    bool dump_equilibration{};
+    std::string dump_output;
     InitializationOptions initialization{};
   };
   Config parse_config(const int argc, char** argv);

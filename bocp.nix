@@ -4,6 +4,7 @@
   cmake,
   mpi,
   nlohmann_json,
+  adios2,
   python3,
   nativeArch ? false,
   fastMath ? false,
@@ -12,7 +13,7 @@
 
 stdenv.mkDerivation {
   pname = "bocp";
-  version = "0.1.1";
+  version = "0.2.0";
 
   src = lib.cleanSourceWith {
     src = ./.;
@@ -40,6 +41,7 @@ stdenv.mkDerivation {
   buildInputs = [
     mpi
     nlohmann_json
+    adios2
   ];
   nativeCheckInputs = [ python3 ];
   doCheck = true;

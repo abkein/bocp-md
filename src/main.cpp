@@ -2,16 +2,15 @@
 #include "config.hpp"
 #include "core.hpp"
 #include "force.hpp"
-#include "pressure.hpp"
+#include "mpi.hpp"
+#include "output.hpp"
+#include "trajectory.hpp"
 
 #include <array>
-#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <filesystem>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -19,62 +18,17 @@
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 #include <omp.h>
-#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <system_error>
-#include <utility>
 
 namespace {
-  std::string safe_strerror(const int errnum) {
-    return std::generic_category().message(errnum);
-  }
-
-  class Output {
-   public:
-    static void check_path(const std::string& filename, const bool overwrite) {
-      if (!overwrite && std::filesystem::exists(filename)) {
-        throw std::runtime_error("Cannot create " + filename + ": file already exists (use --overwrite)");
-      }
-    }
-    Output(std::string filename, const bool overwrite) : path(std::move(filename)) {
-      check_path(path, overwrite);
-      open();
-    }
-    ~Output()                        = default;
-    Output(const Output&)            = delete;
-    Output(Output&&)                 = delete;
-    Output& operator=(const Output&) = delete;
-    Output& operator=(Output&&)      = delete;
-    void write(const std::string& text) {
-      file << text;
-      file.flush();
-      if (!file) { throw std::runtime_error("Failed to write " + path + ": " + safe_strerror(errno)); }
-    }
-    void close() {
-      file.close();
-      if (!file) { throw std::runtime_error("Failed to close " + path + ": " + safe_strerror(errno)); }
-    }
-    void replace(const std::string& text) {
-      close();
-      open();
-      write(text);
-    }
-
-   private:
-    void open() {
-      file.open(path, std::ios::out | std::ios::trunc);
-      if (!file) { throw std::runtime_error("Cannot create " + path + ": " + safe_strerror(errno)); }
-    }
-    std::ofstream file;
-    std::string path;
-  };
+  using bocp::Output;
 
   nlohmann::json metadata(const bocp::Config& c, const std::size_t requested_particles, const std::size_t bcc_iterations, const int ranks,
-                          const int threads, const std::size_t scratch_bytes, const std::span<const bocp::PressureSphere> spheres) {
+                          const int threads, const std::size_t scratch_bytes) {
     nlohmann::json out = {
-        {"bocp_version", "0.1.1"},
+        {"bocp_version", "0.2.0"},
         {"units", "m=q=r_s=1; energy_per_ion; time=tau_0"},
         {"model", "direct_coulomb+uniform_background; wall=collision_resolved_specular"},
         {"initialization_rng", "mt19937_64; thermostat_rng=philox4x32-10+box_muller"},
@@ -105,13 +59,10 @@ namespace {
         {"particle_state_bytes_per_rank", 9 * c.particles * sizeof(double)},
         {"benchmark", c.benchmark},
         {"system_pressure_definition", "p0 plus signed wall-on-ion impulse virial / (3 V sample_duration); wall term zero at phase start"},
-        {"pressure_spheres", spheres.size()},
-        {"pressure_radii_over_R", nlohmann::json::array()},
-        {"pressure_output", c.pressure_output},
-        {"pressure_phase", "production"},
-        {"pressure_units", "epsilon/r_s^3; kinetic=local; pairs=both_inside; boundary=inclusive"},
+        {"dump_every", c.dump_every},
+        {"dump_equilibration", c.dump_equilibration},
+        {"dump_output", c.dump_output},
     };
-    for (const auto& sphere : spheres) { out["pressure_radii_over_R"].push_back(sphere.radius_fraction); }
     return out;
   }
 
@@ -144,12 +95,13 @@ namespace {
     bocp::mpi_check(MPI_Allreduce(&threads, &max_threads, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD), "MPI_Allreduce(thread count)");
     if (min_threads != max_threads) { throw std::runtime_error("Use the same OpenMP thread count on every rank"); }
     // Open output before allocating large state or starting expensive work.
-    std::unique_ptr<Output> output, metadata_output, pressure_output;
+    std::unique_ptr<Output> output, metadata_output;
+    std::unique_ptr<bocp::TrajectoryWriter> trajectory;
     if (rank == 0) {
       // Check all existing paths before opening any output.
       Output::check_path(config.output, config.overwrite);
       Output::check_path(config.metadata_output, config.overwrite);
-      if (config.pressure_spheres > 0) { Output::check_path(config.pressure_output, config.overwrite); }
+      if (config.dump_every != 0U) { bocp::check_trajectory_output(config.dump_output, config.overwrite); }
       output          = std::make_unique<Output>(config.output, config.overwrite);
       metadata_output = std::make_unique<Output>(config.metadata_output, config.overwrite);
     }
@@ -172,10 +124,13 @@ namespace {
                     "MPI_Bcast(positions)");
     bocp::mpi_check(MPI_Bcast(state.velocity.data().data(), static_cast<int>(3 * config.particles), MPI_DOUBLE, 0, MPI_COMM_WORLD),
                     "MPI_Bcast(velocities)");
-    bocp::ForceCalculator forces(config.particles, MPI_COMM_WORLD, threads, config.pressure_spheres);
+    bocp::ForceCalculator forces(config.particles, MPI_COMM_WORLD, threads);
     nlohmann::json run_metadata;
     if (rank == 0) {
-      run_metadata = metadata(config, requested_particles, initialization[1], ranks, threads, forces.scratch_bytes(), forces.pressure_spheres());
+      run_metadata = metadata(config, requested_particles, initialization[1], ranks, threads, forces.scratch_bytes());
+      if (config.dump_every != 0U) {
+        trajectory = std::make_unique<bocp::TrajectoryWriter>(config.dump_output, config.particles, radius, config.dt, config.overwrite);
+      }
       metadata_output->write(run_metadata.dump(2) + '\n');
       if (config.initialization.method == bocp::Initialization::bcc) {
         std::cerr << "BCC initialization: requested " << requested_particles << ", actual " << config.particles << " ions after " << initialization[1]
@@ -184,7 +139,7 @@ namespace {
       std::cerr << "BOCP: " << config.particles << " ions, " << ranks << " ranks x " << threads << " threads; force scratch "
                 << static_cast<double>(forces.scratch_bytes()) / (1024.0 * 1024.0) << " MiB/rank\n";
     }
-    double pair_energy = forces.evaluate(state, true, config.equil_steps == 0);
+    double pair_energy = forces.evaluate(state, true);
     if constexpr (!bocp::fast_math) {
       if (!bocp::finite_state(state)) { throw std::runtime_error("Nonfinite initial state"); }
     }
@@ -212,52 +167,39 @@ namespace {
                       "total_per_ion,pressure,elapsed_seconds\n");
       }
       const auto sample_now = [&](const char* phase, const std::uint64_t step, const std::uint64_t phase_step, const double wall_virial) {
-        if (rank == 0) {
-          sample(*output, state, pair_energy, phase, step, phase_step, config.dt, MPI_Wtime() - start, wall_virial);
-          if (pressure_output) {
-            const auto pressures = bocp::sphere_pressures(state, forces.pressure_spheres(), forces.pressure_pair_energies());
-            std::ostringstream row;
-            row << std::setprecision(17) << step;
-            for (const double pressure : pressures) { row << ',' << pressure; }
-            row << '\n';
-            pressure_output->write(row.str());
-          }
-        }
+        if (rank == 0) { sample(*output, state, pair_energy, phase, step, phase_step, config.dt, MPI_Wtime() - start, wall_virial); }
       };
+      bocp::Sum cumulative_impulse;
       std::uint64_t step = 0;
       for (int phase = 0; phase < 2; ++phase) {
         const bool equilibrating = phase == 0;
         const auto length        = equilibrating ? config.equil_steps : config.steps;
         if (equilibrating && length == 0) { continue; }
-        const char* name = equilibrating ? "equilibration" : "production";
-        if (!equilibrating && config.pressure_spheres > 0) {
-          if (rank == 0) {
-            pressure_output = std::make_unique<Output>(config.pressure_output, config.overwrite);
-            std::ostringstream header;
-            header << "step";
-            for (std::size_t s = 0; s < config.pressure_spheres; ++s) { header << ",p" << s; }
-            header << '\n';
-            pressure_output->write(header.str());
-          }
-          // No pressure sums were collected during equilibration. Refresh them
-          // now for the initial production sample, without advancing the state.
-          if (config.equil_steps > 0) { pair_energy = forces.evaluate(state, true); }
-        }
+        const char* name      = equilibrating ? "equilibration" : "production";
+        const bool dump_phase = trajectory && (!equilibrating || config.dump_equilibration);
+        const auto dump       = [&](const std::uint64_t phase_step) {
+          trajectory->write(state, step, phase_step, !equilibrating, static_cast<double>(step) * config.dt, cumulative_impulse.value());
+        };
+        if (dump_phase) { dump(0); }
         sample_now(name, step, 0, 0.0);
         bocp::Sum wall_impulse;
         std::uint64_t previous_sample = 0;
         for (std::uint64_t local_step = 1; local_step <= length; ++local_step) {
           if (equilibrating) { bocp::thermostat(state, temperature, config.friction, config.dt / 2.0, config.seed, 2 * (local_step - 1)); }
           bocp::kick(state, config.dt / 2.0);
-          wall_impulse.add(bocp::drift(state, radius, config.dt));
+          const double impulse = bocp::drift(state, radius, config.dt);
+          wall_impulse.add(impulse);
+          if (trajectory) { cumulative_impulse.add(impulse); }
           const bool sampled = local_step % config.sample_every == 0 || local_step == length;
-          pair_energy        = forces.evaluate(state, sampled, !equilibrating);
+          pair_energy        = forces.evaluate(state, sampled);
           bocp::kick(state, config.dt / 2.0);
           if (equilibrating) { bocp::thermostat(state, temperature, config.friction, config.dt / 2.0, config.seed, 2 * (local_step - 1) + 1); }
           if constexpr (!bocp::fast_math) {
             if (!bocp::finite_state(state)) { throw std::runtime_error("Nonfinite integrated state; reduce timestep"); }
           }
           ++step;
+          // The next phase writes the shared boundary as production step zero.
+          if (dump_phase && (local_step == length ? !equilibrating : local_step % config.dump_every == 0)) { dump(local_step); }
           if (sampled) {
             const double duration = static_cast<double>(local_step - previous_sample) * config.dt;
             // The wall transfers inward momentum to the ions at radius R.
@@ -273,12 +215,12 @@ namespace {
     if (rank == 0) {
       run_metadata["elapsed_seconds"] = MPI_Wtime() - start;
       output->close();
-      if (pressure_output) { pressure_output->close(); }
+      if (trajectory) { trajectory->close(); }
       metadata_output->replace(run_metadata.dump(2) + '\n');
       metadata_output->close();
       std::cerr << "Output: " << config.output << '\n';
       std::cerr << "Metadata output: " << config.metadata_output << '\n';
-      if (pressure_output) { std::cerr << "Pressure output: " << config.pressure_output << '\n'; }
+      if (trajectory) { std::cerr << "Trajectory: " << config.dump_output << '\n'; }
     }
     return 0;
   }

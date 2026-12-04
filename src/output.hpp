@@ -1,0 +1,56 @@
+#pragma once
+
+#include <cerrno>
+#include <filesystem>
+#include <fstream>
+#include <ios>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <utility>
+namespace bocp {
+  inline std::string safe_strerror(const int errnum) {
+    return std::generic_category().message(errnum);
+  }
+
+  class Output {
+   public:
+    static void check_path(const std::string& filename, const bool overwrite) {
+      if (!overwrite && std::filesystem::exists(filename)) {
+        throw std::runtime_error("Cannot create " + filename + ": file already exists (use --overwrite)");
+      }
+    }
+    Output(std::string filename, const bool overwrite) : path(std::move(filename)) {
+      check_path(path, overwrite);
+      open(overwrite);
+    }
+    ~Output()                        = default;
+    Output(const Output&)            = delete;
+    Output(Output&&)                 = delete;
+    Output& operator=(const Output&) = delete;
+    Output& operator=(Output&&)      = delete;
+    void write(const std::string& text) {
+      file << text;
+      file.flush();
+      if (!file) { throw std::runtime_error("Failed to write " + path + ": " + safe_strerror(errno)); }
+    }
+    void close() {
+      file.close();
+      if (!file) { throw std::runtime_error("Failed to close " + path + ": " + safe_strerror(errno)); }
+    }
+    void replace(const std::string& text) {
+      close();
+      open(true);
+      write(text);
+    }
+
+   private:
+    void open(const bool overwrite) {
+      file.open(path, std::ios::out | (overwrite ? std::ios::trunc : std::ios::noreplace));
+      if (!file) { throw std::runtime_error("Cannot create " + path + ": " + safe_strerror(errno)); }
+    }
+    std::ofstream file;
+    std::string path;
+  };
+
+}    // namespace bocp

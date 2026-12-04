@@ -1,6 +1,7 @@
 #include "../src/build_options.hpp"
 #include "../src/core.hpp"
 #include "../src/force.hpp"
+#include "../src/mpi.hpp"
 
 #include <algorithm>
 #include <cmath>
