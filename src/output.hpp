@@ -15,9 +15,9 @@ namespace bocp {
 
   class Output {
    public:
-    static void check_path(const std::string& filename, const bool overwrite) {
+    static void check_path(const std::string& filename, const bool overwrite, const char* existing_file_hint = "use --overwrite") {
       if (!overwrite && std::filesystem::exists(filename)) {
-        throw std::runtime_error("Cannot create " + filename + ": file already exists (use --overwrite)");
+        throw std::runtime_error("Cannot create " + filename + ": file already exists (" + existing_file_hint + ")");
       }
     }
     Output(std::string filename, const bool overwrite) : path(std::move(filename)) {

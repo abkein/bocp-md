@@ -27,10 +27,8 @@ namespace bocp {
 
   RadialGrid density_grid(const double radius, const std::size_t bins) {
     RadialGrid grid{.dr = radius / static_cast<double>(bins), .edges = std::vector<double>(bins + 1)};
-    for (std::size_t i = 0; i <= bins; ++i) {
-      // Match the exact radii used by make_pressure_spheres, in ascending order.
-      grid.edges[i] = radius * (static_cast<double>(i) / static_cast<double>(bins));
-    }
+    for (std::size_t i = 1; i < bins; ++i) { grid.edges[i] = radius * (static_cast<double>(i) / static_cast<double>(bins)); }
+    grid.edges.back() = radius;
     return grid;
   }
 
@@ -133,12 +131,20 @@ namespace bocp {
     ProfileCounts counts(grids);
     std::vector<double> radii(counts.mab.empty() ? 0 : positions.size());
     for (std::size_t i = 0; i < positions.size(); ++i) {
-      const double r = norm(positions.get(i));
+      const auto p    = positions.get(i);
+      const double r2 = dot(p, p);
+      const double r  = std::sqrt(r2);
       if (!(r <= grids.radius * (1.0 + 64 * std::numeric_limits<double>::epsilon()))) {
         throw std::runtime_error("Trajectory ion outside the reflecting sphere");
       }
       if (!radii.empty()) { radii[i] = std::min(r, grids.radius); }
-      if (!counts.fc.empty()) { ++counts.fc[right_closed_bin(grids.fc, r)]; }
+      if (!counts.fc.empty()) {
+        const auto shell = enclosing_shell(r2, grids.fc.bins(), [&](const std::size_t bin) noexcept(true) {
+          const auto edge = grids.fc.edges[bin + 1];
+          return edge * edge;
+        });
+        ++counts.fc[shell];
+      }
     }
     if (!counts.fp.empty()) {
       const auto reference = nearest(positions);

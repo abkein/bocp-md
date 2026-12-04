@@ -252,6 +252,8 @@ bocp-analyze run.bp --fp-dr 0.1 --fc-dr pressure --pressure-spheres 50 \
 Here every pair-distribution bin uses reference ions within radius 5 of the center. To examine the density before
 choosing a core radius, use `--fc-bins S` for $S$ density shells on the pressure grid. To compute pressures alongside
 the density, use `--fc-dr pressure --pressure-spheres S`. Both grids have edges $kR/S$ from the center to the wall.
+Density and pressure both count an ion inside an interior sphere of radius $b$ when
+$\mathbf r_i\cdot\mathbf r_i\le b^2$.
 
 **Center and nearest-ion profiles.** `--fc-dr WIDTH` counts distances from the system center. `--fp-dr WIDTH`
 selects the ion nearest the center in each frame (lowest ion index on a tie) and counts its neighbors, excluding
@@ -281,7 +283,7 @@ $$
 g_{ab}=\frac{\sum_t C_{ab}(t)}{(b^3-a^3)\sum_t M_{ab}(t)}.
 $$
 
-**Analysis files.** Each enabled profile writes a raw-count CSV beside the trajectory. The header uses one-based bin
+**Analysis files.** Each enabled profile writes a raw-count CSV. The header uses one-based bin
 numbers. Rows follow global step order, with zeros for empty bins.
 
 | File            | Header                    | Rows per selected frame        |
@@ -295,13 +297,23 @@ Each object contains `dr`, `bin_edges`, and normalized `values`. CSV column `k` 
 `k`. The `g` object also records `mode`, `s_max`, `core_radius` where applicable, and pooled integer `cab` and `mab`
 arrays. A zero denominator gives JSON `null`. These files replace the former combined profile and count CSVs.
 
+By default, `<stem>` is the trajectory path with its extension removed. Reusing a stem with `--overwrite` replaces
+its summary with the profiles and frame window from the current invocation. Use `--output-prefix PATH` to keep a
+separate set of CSVs and JSON. The parent directory must exist. These commands produce `run-analysis.json` for the
+density and `bulk-analysis.json` for the pair distribution.
+
+```bash
+bocp-analyze run.bp --fc-bins 50
+bocp-analyze run.bp --g-dr 0.05 --g-smax 3 --output-prefix bulk
+```
+
 [border-correction]: https://book.spatstat.org/sample-chapters/chapter07.pdf#page=17
 
 ### Pressure in concentric spheres
 
 Pass `--pressure-spheres S` to `bocp-analyze` to calculate $S>0$ concentric pressures at saved production steps.
 The radii are $r_i/R=(S-i)/S$ for $i=0,\ldots,S-1$, using the actual particle count after initialization.
-The default output is `<trajectory stem>-pressure.csv`. Use `--pressure-output PATH` to override it.
+The default output is `<stem>-pressure.csv`. An explicit `--pressure-output PATH` overrides the generated path.
 For three spheres the header is `step,p0,p1,p2`. To reproduce the former online sampling schedule, specify
 `--dump-every` equal to the old `--sample-every` and run the analyzer on the resulting trajectory.
 

@@ -622,6 +622,34 @@ def main():
     assert set(density) == {"radius", "frames", "f_c"} and density["f_c"] == aligned_density
     assert pressure_csv(fixture).read_bytes() == old_pressure
 
+    # A later analysis can use its own frame window and output files.
+    saved_density = {
+        profile_path(fixture, name): profile_path(fixture, name).read_bytes() for name in ("fc.csv", "analysis.json")
+    }
+    separate = args.work_dir / "independent-profiles"
+    separate.mkdir(exist_ok=True)
+    prefix = separate / "run.bulk"
+    # The output prefix is literal, including the dot. The helpers take a BP path.
+    bulk = separate / "run.bulk.bp"
+    for suffix in ("g.csv", "analysis.json", "pressure.csv"):
+        profile_path(bulk, suffix).unlink(missing_ok=True)
+    analyze(fixture, "--g-dr", "0.5", "--first-step", "1", "--output-prefix", str(prefix), "--pressure-spheres", "2")
+    bulk_summary, _ = verify_profiles(bulk, [1])
+    assert set(bulk_summary) == {"radius", "frames", "g"}
+    assert [int(r["step"]) for r in read_csv(pressure_csv(bulk), ["step", "p0", "p1"])] == [1]
+    assert all(path.read_bytes() == content for path, content in saved_density.items())
+    assert pressure_csv(fixture).read_bytes() == old_pressure
+    failure = analyze(fixture, "--g-dr", "0.5", "--output-prefix", str(prefix), success=False)
+    assert "--output-prefix" in failure.stderr and "--overwrite" in failure.stderr
+    custom_pressure = separate / "custom.csv"
+    custom_pressure.unlink(missing_ok=True)
+    analyze(
+        fixture, "--pressure-spheres", "1", "--output-prefix", str(prefix), "--pressure-output", str(custom_pressure)
+    )
+    assert len(read_csv(custom_pressure, ["step", "p0"])) == 2
+    failure = analyze(fixture, "--fp-dr", "1", "--output-prefix", str(fixture / "inside"), "--overwrite", success=False)
+    assert "must be different files" in failure.stderr
+
     analyze(
         fixture,
         "--fp-dr",

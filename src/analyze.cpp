@@ -41,13 +41,14 @@ namespace {
   --g-core-radius LENGTH  Core boundary in core mode (default R)
   --include-equilibration Include saved equilibration frames in radial profiles
   --pressure-spheres S    Production pressures for S concentric spheres
-  --pressure-output PATH  Pressure CSV (default <trajectory stem>-pressure.csv)
+  --output-prefix PREFIX  Prefix for generated output paths (default trajectory stem)
+  --pressure-output PATH  Pressure CSV (overrides <prefix>-pressure.csv)
   --first-step STEP       Inclusive lower bound on the global simulation step
   --last-step STEP        Inclusive upper bound on the global simulation step
   --overwrite             Permit replacement of existing analysis outputs
 
-  Enabled profiles write <trajectory stem>-{fp,fc,g}.csv with integer counts
-  and <trajectory stem>-analysis.json with normalized means and bin edges.
+  Enabled profiles write <prefix>-{fp,fc,g}.csv with integer counts
+  and <prefix>-analysis.json with normalized means and bin edges.
   Lengths are in ion-sphere radii.
 )";
 
@@ -79,6 +80,7 @@ namespace {
     options.input = argv[1];
     std::set<std::string> seen;
     std::optional<double> shared_dr;
+    std::string prefix;
     bool match_pressure = false;
     for (int i = 2; i < argc; ++i) {
       const std::string flag(argv[i]);
@@ -124,6 +126,8 @@ namespace {
         options.first = bocp::number<std::uint64_t>(value, flag);
       } else if (flag == "--last-step") {
         options.last = bocp::number<std::uint64_t>(value, flag);
+      } else if (flag == "--output-prefix") {
+        prefix = value;
       } else if (flag == "--pressure-output") {
         options.pressure_output = value;
       } else {
@@ -148,14 +152,16 @@ namespace {
     if (options.first > options.last) { throw std::invalid_argument("Reversed global step bounds"); }
     if (!options.profiles() && options.equilibration) { throw std::invalid_argument("--include-equilibration requires a radial profile"); }
     if ((options.spheres == 0U) && !options.pressure_output.empty()) { throw std::invalid_argument("--pressure-output requires --pressure-spheres"); }
-    const auto path = std::filesystem::path(options.input).lexically_normal();
-    auto base       = path.has_filename() ? path : path.parent_path();
-    const auto stem = base.replace_extension().string();
-    if (options.fp_dr) { options.fp_output = stem + "-fp.csv"; }
-    if (options.fc_dr || options.fc_bins != 0U) { options.fc_output = stem + "-fc.csv"; }
-    if (options.g_dr) { options.g_output = stem + "-g.csv"; }
-    if (options.profiles()) { options.summary_output = stem + "-analysis.json"; }
-    if (options.spheres != 0U && options.pressure_output.empty()) { options.pressure_output = stem + "-pressure.csv"; }
+    if (prefix.empty()) {
+      const auto path = std::filesystem::path(options.input).lexically_normal();
+      auto base       = path.has_filename() ? path : path.parent_path();
+      prefix          = base.replace_extension().string();
+    }
+    if (options.fp_dr) { options.fp_output = prefix + "-fp.csv"; }
+    if (options.fc_dr || options.fc_bins != 0U) { options.fc_output = prefix + "-fc.csv"; }
+    if (options.g_dr) { options.g_output = prefix + "-g.csv"; }
+    if (options.profiles()) { options.summary_output = prefix + "-analysis.json"; }
+    if (options.spheres != 0U && options.pressure_output.empty()) { options.pressure_output = prefix + "-pressure.csv"; }
     return options;
   }
 
@@ -211,7 +217,7 @@ namespace {
     for (const auto* path : {&options.fp_output, &options.fc_output, &options.g_output, &options.summary_output, &options.pressure_output}) {
       if (path->empty()) { continue; }
       for (const auto& existing : paths) { bocp::require_distinct_paths(*path, existing); }
-      bocp::Output::check_path(*path, options.overwrite);
+      bocp::Output::check_path(*path, options.overwrite, "choose a different --output-prefix or use --overwrite to replace existing outputs");
       paths.push_back(*path);
     }
   }

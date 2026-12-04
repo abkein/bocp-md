@@ -1,6 +1,7 @@
 #include "pressure.hpp"
 #include "build_options.hpp"
 #include "core.hpp"
+#include "radial.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -16,28 +17,24 @@ namespace bocp {
     if (!(radius > 0) || count > static_cast<std::size_t>(INT_MAX)) {
       throw std::invalid_argument("Pressure spheres require positive radius and at most INT_MAX spheres");
     }
+    if (count == 0) { return {}; }
+    const auto grid = density_grid(radius, count);
     std::vector<PressureSphere> spheres;
     spheres.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
       const double fraction = static_cast<double>(count - i) / static_cast<double>(count);
-      const double r        = radius * fraction;
+      const double r        = grid.edges[count - i];
       spheres.push_back({.radius_fraction = fraction, .radius_squared = r * r, .volume = (4.0 * std::numbers::pi / 3.0) * r * r * r});
     }
     return spheres;
   }
 
   std::size_t innermost_pressure_sphere(const Vec3& position, const std::span<const PressureSphere> spheres) noexcept(true) {
-    const double r2   = dot(position, position);
-    std::size_t inner = 0, end = spheres.size();
-    while (inner + 1 < end) {
-      const auto middle = inner + (end - inner) / 2;
-      if (r2 <= spheres[middle].radius_squared) {
-        inner = middle;
-      } else {
-        end = middle;
-      }
-    }
-    return inner;
+    const auto last  = spheres.size() - 1;
+    const auto shell = enclosing_shell(dot(position, position), spheres.size(), [&](const std::size_t bin) noexcept(true) {
+      return spheres[last - bin].radius_squared;
+    });
+    return last - shell;
   }
 
   std::vector<double> sphere_pressures(const State& state, const std::span<const PressureSphere> spheres) {
