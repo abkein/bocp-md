@@ -1,26 +1,33 @@
 #pragma once
 #include "core.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace bocp {
-  struct ShellCounts {
-    explicit ShellCounts(const std::size_t bins) : pair(bins), center(bins) {}
-    std::vector<std::uint64_t> pair, center;
+  using Counts = std::vector<std::uint64_t>;
+
+  struct RadialGrid {
+    double dr{};
+    std::vector<double> edges;
+    [[nodiscard]] std::size_t bins() const noexcept(true) { return edges.empty() ? 0 : edges.size() - 1; }
   };
 
-  class RadialGrid {
-   public:
-    RadialGrid(const double radius, const double width);
-    [[nodiscard]] std::size_t size() const noexcept(true) { return 2 * wall_bin_count_; }
-    [[nodiscard]] double edge(const std::size_t index) const noexcept(true);
-    [[nodiscard]] std::size_t extent(const ShellCounts& counts) const noexcept(true);
-    [[nodiscard]] ShellCounts histogram(const Vectors& positions) const;
+  RadialGrid width_grid(const double limit, const double dr);
+  RadialGrid density_grid(const double radius, const std::size_t bins);
+  void extend_pair_grid(RadialGrid& grid, const double farthest);
+  double farthest_pair_distance(const Vectors& positions) noexcept(true);
 
-   private:
-    [[nodiscard]] std::size_t bin(const double distance) const noexcept(true);
-    double radius_, width_;
-    std::size_t wall_bin_count_;
+  enum class ReferenceMode : std::uint8_t { border, core };
+  struct ProfileGrids {
+    RadialGrid fp, fc, g;
+    ReferenceMode mode = ReferenceMode::border;
+    double radius{}, core_radius{};
   };
+  struct ProfileCounts {
+    explicit ProfileCounts(const ProfileGrids& grids);
+    Counts fp, fc, cab, mab;
+  };
+  ProfileCounts count_profiles(const Vectors& positions, const ProfileGrids& grids);
 }    // namespace bocp

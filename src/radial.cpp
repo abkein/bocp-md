@@ -1,71 +1,153 @@
 #include "radial.hpp"
 #include "core.hpp"
+#include "neighbor_cells.hpp"
 
 #include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <omp.h>
 #include <stdexcept>
+#include <vector>
 
 namespace bocp {
-  RadialGrid::RadialGrid(const double radius, const double width) : radius_(radius), width_(width) {
-    // Limit each MPI histogram to a representable MPI count.
-    if (radius <= 0 || width <= 0 || radius / width > INT_MAX / 2) {
-      throw std::invalid_argument("Invalid radial bin width or too many radial shells");
+  RadialGrid width_grid(const double limit, const double dr) {
+    if (!(dr > 0) || !(limit > 0) || limit / dr > INT_MAX) { throw std::invalid_argument("Invalid radial width or too many bins"); }
+    RadialGrid grid{.dr = dr, .edges = {0.0}};
+    const auto bins = static_cast<std::size_t>(std::ceil(limit / dr));
+    grid.edges.reserve(bins + 1);
+    for (std::size_t i = 1; i < bins; ++i) {
+      const double edge = static_cast<double>(i) * dr;
+      if (edge < limit) { grid.edges.push_back(edge); }
     }
-    wall_bin_count_ = std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(radius / width)));
-    // A quotient just above an integer can round its multiple back onto R.
-    if (wall_bin_count_ > 1 && static_cast<double>(wall_bin_count_ - 1) * width >= radius) { --wall_bin_count_; }
+    grid.edges.push_back(limit);
+    return grid;
   }
 
-  double RadialGrid::edge(const std::size_t index) const noexcept(true) {
-    if (index == size()) { return 2 * radius_; }
-    if (index >= wall_bin_count_) { return radius_ + static_cast<double>(index - wall_bin_count_) * width_; }
-    return static_cast<double>(index) * width_;
-  }
-
-  std::size_t RadialGrid::bin(const double distance) const noexcept(true) {
-    const auto offset = distance > radius_ ? wall_bin_count_ : 0;
-    const auto local  = static_cast<std::size_t>((distance - edge(offset)) / width_);
-    auto index        = offset + std::min(local, wall_bin_count_ - 1);
-    // Compare with the actual edges for right-closed shells and rounded ratios.
-    if (index > offset && distance <= edge(index)) {
-      --index;
-    } else if (index + 1 < size() && distance > edge(index + 1)) {
-      ++index;
+  RadialGrid density_grid(const double radius, const std::size_t bins) {
+    RadialGrid grid{.dr = radius / static_cast<double>(bins), .edges = std::vector<double>(bins + 1)};
+    for (std::size_t i = 0; i <= bins; ++i) {
+      // Match the exact radii used by make_pressure_spheres, in ascending order.
+      grid.edges[i] = radius * (static_cast<double>(i) / static_cast<double>(bins));
     }
-    return index;
+    return grid;
   }
 
-  ShellCounts RadialGrid::histogram(const Vectors& positions) const {
-    ShellCounts counts(size());
-    if (positions.size() == 0U) { throw std::invalid_argument("Empty radial frame"); }
-    std::size_t reference  = 0;
-    double nearest_squared = std::numeric_limits<double>::max();
+  void extend_pair_grid(RadialGrid& grid, const double farthest) {
+    const double radius = grid.edges.back();
+    const double target = std::min(farthest, 2 * radius);
+    for (std::size_t i = 1; grid.edges.back() < target; ++i) {
+      if (grid.bins() == INT_MAX) { throw std::invalid_argument("Too many pair profile bins"); }
+      grid.edges.push_back(std::min(radius + static_cast<double>(i) * grid.dr, 2 * radius));
+    }
+  }
+
+  namespace {
+    std::size_t nearest(const Vectors& positions) noexcept(true) {
+      std::size_t reference = 0;
+      double minimum        = std::numeric_limits<double>::max();
+      for (std::size_t i = 0; i < positions.size(); ++i) {
+        const auto p         = positions.get(i);
+        const double squared = dot(p, p);
+        if (squared < minimum) {
+          minimum   = squared;
+          reference = i;
+        }
+      }
+      return reference;
+    }
+
+    std::size_t right_closed_bin(const RadialGrid& grid, const double distance) noexcept(true) {
+      return std::lower_bound(grid.edges.begin() + 1, grid.edges.end(), std::min(distance, grid.edges.back())) - (grid.edges.begin() + 1);
+    }
+
+    bool shell_fits(const double center_distance, const double outer_edge, const double radius) noexcept(true) {
+      // Subtract the larger length so a tiny positive shell at the wall (or
+      // an off-center reference for a shell of radius R) cannot round away.
+      return std::min(center_distance, outer_edge) <= radius - std::max(center_distance, outer_edge);
+    }
+
+    void count_bulk(const Vectors& positions, const std::vector<double>& radii, const ProfileGrids& grids, ProfileCounts& counts) {
+      const auto& edges   = grids.g.edges;
+      const double cutoff = edges.back();
+      const auto bins     = grids.g.bins();
+      NeighborCells cells(positions.size(), grids.radius, cutoff);
+      std::vector<std::size_t> eligible(positions.size());
+      for (std::size_t i = 0; i < positions.size(); ++i) {
+        cells.insert(i, positions.get(i));
+        if (grids.mode == ReferenceMode::core) {
+          eligible[i] = shell_fits(radii[i], cutoff, grids.core_radius) ? bins : 0;
+        } else {
+          const auto end = std::partition_point(edges.begin() + 1, edges.end(), [&](const double b) {
+            return shell_fits(radii[i], b, grids.radius);
+          });
+          eligible[i]    = end - (edges.begin() + 1);
+        }
+        // Tally the last eligible shell, then sum back towards the origin.
+        if (eligible[i] > 0) { ++counts.mab[eligible[i] - 1]; }
+      }
+      for (std::size_t i = bins - 1; i > 0; --i) { counts.mab[i - 1] += counts.mab[i]; }
+
+      const int threads = std::min(omp_get_max_threads(), static_cast<int>(positions.size()));
+      std::vector<Counts> partial(threads, Counts(bins));
+      #pragma omp parallel for default(none) shared(positions, eligible, partial, cells, edges, grids) num_threads(threads) schedule(static)
+      for (std::size_t i = 0; i < positions.size(); ++i) {
+        if (eligible[i] == 0) { continue; }
+        auto& local               = partial[omp_get_thread_num()];
+        const auto origin         = positions.get(i);
+        const double max_distance = edges[eligible[i]];
+        cells.for_each_candidate(origin, [&](const std::size_t j) noexcept(true) {
+          if (j == i) { return; }
+          const double distance = norm(positions.get(j) - origin);
+          if (distance >= max_distance) { return; }
+          // Uniform left-closed bins, with a possibly shortened final shell.
+          auto bin = std::min(static_cast<std::size_t>(distance / grids.g.dr), eligible[i] - 1);
+          if (bin > 0 && distance < edges[bin]) {
+            --bin;
+          } else if (distance >= edges[bin + 1]) {
+            ++bin;
+          }
+          ++local[bin];
+        });
+      }
+      for (const auto& local : partial) {
+        for (std::size_t b = 0; b < bins; ++b) { counts.cab[b] += local[b]; }
+      }
+    }
+  }    // namespace
+
+  double farthest_pair_distance(const Vectors& positions) noexcept(true) {
+    const auto origin       = positions.get(nearest(positions));
+    double farthest_squared = 0;
     for (std::size_t i = 0; i < positions.size(); ++i) {
-      const auto p          = positions.get(i);
-      const double squared  = dot(p, p);
-      const double distance = std::sqrt(squared);
-      if (!(distance <= radius_ * (1.0 + 64 * std::numeric_limits<double>::epsilon()))) {
+      const auto delta = positions.get(i) - origin;
+      farthest_squared = std::max(farthest_squared, dot(delta, delta));
+    }
+    return std::sqrt(farthest_squared);
+  }
+
+  ProfileCounts::ProfileCounts(const ProfileGrids& grids) : fp(grids.fp.bins()), fc(grids.fc.bins()), cab(grids.g.bins()), mab(grids.g.bins()) {}
+
+  ProfileCounts count_profiles(const Vectors& positions, const ProfileGrids& grids) {
+    ProfileCounts counts(grids);
+    std::vector<double> radii(counts.mab.empty() ? 0 : positions.size());
+    for (std::size_t i = 0; i < positions.size(); ++i) {
+      const double r = norm(positions.get(i));
+      if (!(r <= grids.radius * (1.0 + 64 * std::numeric_limits<double>::epsilon()))) {
         throw std::runtime_error("Trajectory ion outside the reflecting sphere");
       }
-      ++counts.center[bin(std::min(distance, radius_))];
-      if (squared < nearest_squared) {
-        nearest_squared = squared;
-        reference       = i;
+      if (!radii.empty()) { radii[i] = std::min(r, grids.radius); }
+      if (!counts.fc.empty()) { ++counts.fc[right_closed_bin(grids.fc, r)]; }
+    }
+    if (!counts.fp.empty()) {
+      const auto reference = nearest(positions);
+      const auto origin    = positions.get(reference);
+      for (std::size_t i = 0; i < positions.size(); ++i) {
+        if (i != reference) { ++counts.fp[right_closed_bin(grids.fp, norm(positions.get(i) - origin))]; }
       }
     }
-    const auto origin = positions.get(reference);
-    for (std::size_t i = 0; i < positions.size(); ++i) {
-      if (i != reference) { ++counts.pair[bin(std::min(norm(positions.get(i) - origin), 2 * radius_))]; }
-    }
+    if (!counts.cab.empty()) { count_bulk(positions, radii, grids, counts); }
     return counts;
-  }
-
-  std::size_t RadialGrid::extent(const ShellCounts& counts) const noexcept(true) {
-    auto end = size();
-    while (end > wall_bin_count_ && (counts.pair[end - 1] == 0U)) { --end; }
-    return end;
   }
 }    // namespace bocp

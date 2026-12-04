@@ -6,6 +6,7 @@ import json
 import math
 import shutil
 import subprocess
+from itertools import pairwise
 from pathlib import Path
 
 SIMULATION_FIELDS = [
@@ -523,13 +524,52 @@ def main():
                 wall_checks += 1
         previous = step
     assert wall_checks >= 1
-    counts_path = args.work_dir / "roundtrip-counts.csv"
+
+    def profile_path(path, suffix):
+        return path.with_name(path.stem + "-" + suffix)
+
+    def verify_profiles(path, steps):
+        """Reconstruct every JSON value using only its emitted counts and edges."""
+        summary = json.loads(profile_path(path, "analysis.json").read_text())
+        assert summary["frames"] == len(steps) and summary["radius"] == 2
+        assert "pressure_radii_over_R" not in summary
+        rows_by_profile = {}
+        for profile in ("f_p", "f_c", "g"):
+            if profile not in summary:
+                continue
+            data = summary[profile]
+            edges = data["bin_edges"]
+            assert edges[0] == 0 and all(a < b for a, b in pairwise(edges))
+            bins = [str(i) for i in range(1, len(edges))]
+            fields = ["step", "quantity", *bins] if profile == "g" else ["step", *bins]
+            rows = read_csv(profile_path(path, profile.replace("_", "") + ".csv"), fields)
+            assert [int(r["step"]) for r in rows] == ([t for t in steps for _ in range(2)] if profile == "g" else steps)
+            counts = [[int(r[i]) for i in bins] for r in rows]
+            assert all(x >= 0 for row in counts for x in row)
+            if profile == "g":
+                assert [r["quantity"] for r in rows] == ["cab", "mab"] * len(steps)
+                numerators = list(map(sum, zip(*counts[::2], strict=True)))
+                samples = list(map(sum, zip(*counts[1::2], strict=True)))
+                assert data["cab"] == numerators and data["mab"] == samples
+            else:
+                assert all(sum(row) == (7 if profile == "f_p" else 8) for row in counts)
+                numerators = list(map(sum, zip(*counts, strict=True)))
+                samples = [len(steps)] * len(bins)
+            volumes = [b**3 - a**3 for a, b in pairwise(edges)]
+            for value, n, m, volume in zip(data["values"], numerators, samples, volumes, strict=True):
+                if m == 0:
+                    assert value is None and n == 0
+                else:
+                    assert math.isclose(value, n / (m * volume), rel_tol=1e-14)
+            rows_by_profile[profile] = counts
+        return summary, rows_by_profile
+
     analyze(
         output,
         "--radial-dr",
         "0.3",
-        "--radial-counts",
-        str(counts_path),
+        "--g-dr",
+        "0.1",
         "--include-equilibration",
         "--pressure-spheres",
         "2",
@@ -540,67 +580,135 @@ def main():
         "--overwrite",
         ranks=3,
     )
-    count_fields = ["step", "r_lo", "r_hi", "n_p", "n_c"]
-    count_rows = read_csv(counts_path, count_fields)
-    assert list(dict.fromkeys(int(row["step"]) for row in count_rows)) == [2, 4, 5, 7]
+    verify_profiles(output, [2, 4, 5, 7])
     assert [int(row["step"]) for row in read_csv(pressure_csv(output), ["step", "p0", "p1"])] == [5, 7]
-    for step in (2, 4, 5, 7):
-        group = [r for r in count_rows if int(r["step"]) == step]
-        assert sum(int(r["n_p"]) for r in group) == 7 and sum(int(r["n_c"]) for r in group) == 8
 
     fixture = args.work_dir / "radial-fixture.bp"
     invoke(["fixture", str(fixture)], binary=args.trajectory_check)
-    expected_pairs = [[1, 2, 2, 1, 1], [2, 2, 2, 1]]
-    expected_center = [[2, 2, 2, 2, 0], [3, 2, 2, 1]]
-    mean_fields = ["r_lo", "r_hi", "f_p", "f_c"]
-    mean_file = fixture.with_name("radial-fixture-radial.csv")
+    previous = None
     for ranks in (1, 3):
-        analyze(fixture, "--radial-dr", "0.5", "--radial-counts", str(counts_path), "--overwrite", ranks=ranks)
-        counts = read_csv(counts_path, count_fields)
-        for step in range(2):
-            selected = [r for r in counts if int(r["step"]) == step]
-            assert [int(r["n_p"]) for r in selected] == expected_pairs[step]
-            assert [int(r["n_c"]) for r in selected] == expected_center[step]
-        means = read_csv(mean_file, mean_fields)
-        assert len(means) == 5
-        for i, row in enumerate(means):
-            a, b = float(row["r_lo"]), float(row["r_hi"])
-            assert a == i / 2 and b == (i + 1) / 2
-            group = [r for r in counts if r["r_lo"] == row["r_lo"]]
-            for f, column in [("f_p", "n_p"), ("f_c", "n_c")]:
-                assert math.isclose(
-                    float(row[f]) * (b**3 - a**3), sum(int(r[column]) for r in group) / 2, abs_tol=1e-12
-                )
-
-    # A missing trailing per-frame bin has zero counts. Check the distinct
-    # mean-only reduction and a partial-width shell ending exactly at the wall.
-    analyze(fixture, "--radial-dr", "0.7", "--last-step", "0", "--overwrite", ranks=3)
-    means = read_csv(mean_file, mean_fields)
-    assert any(float(row["r_hi"]) == 2 for row in means)
-    for field, integral in [("f_p", 7), ("f_c", 8)]:
-        assert math.isclose(
-            sum(float(r[field]) * (float(r["r_hi"]) ** 3 - float(r["r_lo"]) ** 3) for r in means), integral
+        analyze(
+            fixture,
+            "--radial-dr",
+            "0.7",
+            "--fc-dr",
+            "pressure",
+            "--pressure-spheres",
+            "4",
+            "--fp-dr",
+            "0.5",
+            "--g-dr",
+            "0.5",
+            "--overwrite",
+            ranks=ranks,
         )
+        summary, counts = verify_profiles(fixture, [0, 1])
+        assert counts["f_p"] == [[1, 2, 2, 1, 1], [2, 2, 2, 1, 0]]
+        assert counts["f_c"] == [[2, 2, 2, 2], [3, 2, 2, 1]]
+        # The first shell has references but no neighbors. At b=2 only the origin qualifies.
+        # References exactly b from the wall qualify. Separations exactly a enter [a,b).
+        assert counts["g"] == [[0, 6, 4, 0], [6, 4, 2, 0], [0, 10, 6, 2], [7, 5, 3, 1]]
+        assert summary["g"]["mode"] == "border" and summary["g"]["s_max"] == 2
+        assert summary["f_c"]["dr"] == summary["f_p"]["dr"] == summary["g"]["dr"] == 0.5
+        raw = [profile_path(fixture, name).read_bytes() for name in ("fp.csv", "fc.csv", "g.csv", "analysis.json")]
+        if previous is not None:
+            assert raw == previous
+        previous = raw
+
+    aligned_density = summary["f_c"]
+    old_pressure = pressure_csv(fixture).read_bytes()
+    analyze(fixture, "--fc-bins", "4", "--overwrite")
+    density, _ = verify_profiles(fixture, [0, 1])
+    assert set(density) == {"radius", "frames", "f_c"} and density["f_c"] == aligned_density
+    assert pressure_csv(fixture).read_bytes() == old_pressure
+
+    analyze(
+        fixture,
+        "--fp-dr",
+        "0.5",
+        "--fc-dr",
+        "0.7",
+        "--g-dr",
+        "0.4",
+        "--g-mode",
+        "core",
+        "--g-smax",
+        "1",
+        "--first-step",
+        "1",
+        "--overwrite",
+    )
+    summary, counts = verify_profiles(fixture, [1])
+    assert counts["f_p"] == [[2, 2, 2, 1]] and summary["f_p"]["bin_edges"][-1] == 2
+    assert summary["f_c"]["bin_edges"] == [0, 0.7, 1.4, 2]
+    assert summary["g"]["bin_edges"] == [0, 0.4, 0.8, 1] and summary["g"]["core_radius"] == 2
+    assert counts["g"] == [[0, 10, 0], [5, 5, 5]]
+
+    analyze(
+        fixture, "--g-dr", "0.5", "--g-mode", "core", "--g-smax", "1", "--g-core-radius", "1.5", "--overwrite", ranks=2
+    )
+    summary, counts = verify_profiles(fixture, [0, 1])
+    assert summary["g"]["mode"] == "core" and summary["g"]["core_radius"] == 1.5
+    assert counts["g"] == [[0, 2], [2, 2], [0, 6], [3, 3]]
+
+    analyze(fixture, "--g-dr", "0.5", "--last-step", "0", "--overwrite")
+    summary, _ = verify_profiles(fixture, [0])
+    assert summary["g"]["values"][0] == 0 and summary["g"]["values"][-1] is None
+
+    analyze(fixture, "--g-dr", "0.5", "--g-mode", "core", "--g-smax", "2", "--last-step", "0", "--overwrite")
+    summary, _ = verify_profiles(fixture, [0])
+    assert summary["g"]["values"] == [None] * 4
+
+    analyze(fixture, "--radial-dr", "0.7", "--fc-bins", "3", "--overwrite")
+    summary, _ = verify_profiles(fixture, [0, 1])
+    assert summary["f_p"]["bin_edges"] == [0, 0.7, 1.4, 2, 2.7]
+    assert summary["f_c"]["bin_edges"] == [0, 2 / 3, 4 / 3, 2]
+
     for options in [
-        ["--radial-dr", "0.5"],  # existing CSV
+        ["--fp-dr", "0.5"],  # existing outputs
         ["--radial-dr", "0.5", "--first-step", "999", "--overwrite"],
-        ["--radial-dr", "0.5", "--radial-counts", str(mean_file), "--overwrite"],
-        ["--radial-dr", "0.5", "--radial-output", str(fixture / "md.idx"), "--overwrite"],
+        ["--fc-dr", "pressure"],
+        ["--fc-dr", "1", "--fc-bins", "2"],
         ["--radial-dr", "0"],
         ["--radial-dr", "nan"],
-        ["--radial-dr", "inf"],
+        ["--g-dr", "inf"],
         ["--radial-dr", "1e-300"],
         ["--pressure-spheres", "0"],
-        ["--pressure-spheres", "2", "--radial-counts", str(counts_path)],
+        ["--fc-bins", "0"],
+        ["--g-dr", "0.5", "--g-smax", "3"],
+        ["--g-dr", "0.5", "--g-mode", "invalid"],
+        ["--g-dr", "0.5", "--g-mode", "core"],
+        ["--g-dr", "0.5", "--g-core-radius", "1.5"],
+        ["--g-dr", "0.5", "--g-mode", "core", "--g-smax", "2", "--g-core-radius", "1"],
+        ["--g-dr", "0.5", "--g-mode", "core", "--g-smax", "2", "--g-core-radius", "3"],
+        ["--fc-dr", "0.5", "--g-smax", "1"],
     ]:
         analyze(fixture, *options, success=False)
+    for old in ("--radial-counts", "--radial-output"):
+        failure = analyze(fixture, "--radial-dr", "1", old, "old.csv", success=False)
+        assert "was replaced" in failure.stderr
 
-    alias = args.work_dir / "dataset-member.csv"
-    alias.unlink(missing_ok=True)
+    alias = profile_path(fixture, "g.csv")
+    alias.unlink()
     alias.hardlink_to(fixture / "md.idx")
     before = alias.read_bytes()
-    failure = analyze(fixture, "--radial-dr", "0.5", "--radial-output", str(alias), "--overwrite", success=False)
+    failure = analyze(fixture, "--g-dr", "0.5", "--overwrite", success=False)
     assert "must be different files" in failure.stderr and alias.read_bytes() == before
+    alias.unlink()
+    fp_path = profile_path(fixture, "fp.csv")
+    before = fp_path.read_bytes()
+    failure = analyze(
+        fixture,
+        "--fp-dr",
+        "0.5",
+        "--pressure-spheres",
+        "2",
+        "--pressure-output",
+        str(fp_path),
+        "--overwrite",
+        success=False,
+    )
+    assert "must be different files" in failure.stderr and fp_path.read_bytes() == before
 
     output = args.work_dir / "benchmark.csv"
     invoke(

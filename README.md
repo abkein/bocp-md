@@ -240,17 +240,62 @@ invocation.
 
 ### Radial distributions
 
-`--radial-dr WIDTH` writes `<trajectory stem>-radial.csv` with columns `r_lo,r_hi,f_p,f_c`. Set `--radial-output PATH`
-to change the filename. In each frame the analyzer counts distances from the system center for $f_c$. For $f_p$, it
-selects the ion closest to the center anew and counts distances to every other ion, as in the paper. Ties use the
-lowest ion index. Distances use the simulation's ion-sphere radius units.
+Each profile takes its own shell width in ion-sphere radii. For a plasma of radius 10, this command computes
+all three profiles, matches the density bins to the pressure grid, and measures the core pair distribution out
+to separation 3.
 
-The normalized mean for a shell $(a,b]$ is its mean count divided by $b^3-a^3$, with equal weight per selected frame.
-The first shell includes the origin. A shell ends exactly at the wall radius $R$, shortening that shell if needed.
-Shells resume at $R$ and extend through the last occupied pair shell. Over the reported bins,
-$\sum f_c(b^3-a^3)=N$ and $\sum f_p(b^3-a^3)=N-1$. Add `--radial-counts PATH` for integer per-frame counts with
-columns `step,r_lo,r_hi,n_p,n_c`. Trailing pair shells beyond each frame's last occupied shell have zero counts and
-are omitted. The mean includes these zeros.
+```bash
+bocp-analyze run.bp --fp-dr 0.1 --fc-dr pressure --pressure-spheres 50 \
+  --g-dr 0.05 --g-mode core --g-core-radius 8 --g-smax 3
+```
+
+Here every pair-distribution bin uses reference ions within radius 5 of the center. To examine the density before
+choosing a core radius, use `--fc-bins S` for $S$ density shells on the pressure grid. To compute pressures alongside
+the density, use `--fc-dr pressure --pressure-spheres S`. Both grids have edges $kR/S$ from the center to the wall.
+
+**Center and nearest-ion profiles.** `--fc-dr WIDTH` counts distances from the system center. `--fp-dr WIDTH`
+selects the ion nearest the center in each frame (lowest ion index on a tie) and counts its neighbors, excluding
+itself. This reproduces the paper's $f_p$. The sphere centered at the origin and extending to this ion contains no
+other ions in its interior. That can depress $f_p$ at short distances even for independent ions. `--radial-dr WIDTH`
+enables both profiles with a common width. Explicit profile settings override the shorthand.
+
+For $f_p$ and $f_c$, the first shell includes zero and each shell $(a,b]$ includes its upper edge. A shell ends
+exactly at $R$, shortening it when necessary. The $f_p$ shells resume at $R$ through the last occupied shell across
+the selected frames. The normalized value is the mean shell count divided by $b^3-a^3$, with equal weight per frame.
+Thus $\sum f_c(b^3-a^3)=N$ and $\sum f_p(b^3-a^3)=N-1$.
+
+**Bulk pair distribution.** `--g-dr WIDTH` counts ordered pairs in shells $[a,b)$. The last shell ends at
+`--g-smax LENGTH` and can be shorter than the requested width. A separation equal to that cutoff is excluded.
+In the default `--g-mode border`, a reference ion at radius $d_i$ qualifies when $d_i+b\le R$. Its neighbors
+may be anywhere in the plasma. The default cutoff is $R$. A smaller cutoff limits the neighbor search to the
+separations of interest. This is the [border correction of Baddeley, Rubak and Turner, §7.4.3][border-correction].
+
+In `--g-mode core`, specify `--g-smax` and optionally `--g-core-radius` (default $R$). Every bin uses the ions
+with $d_i\le R_{\rm core}-s_{\max}$ in that frame. All counted neighbors then lie inside the chosen core.
+
+For either mode, $M_{ab}$ counts every eligible reference, including those with zero neighbors. $C_{ab}$ counts its
+neighbors in the bin, excluding itself. A pair contributes twice if both directions qualify. With
+$\bar n=3/(4\pi)$, the normalized estimate pooled over the selected frames is
+
+$$
+g_{ab}=\frac{\sum_t C_{ab}(t)}{(b^3-a^3)\sum_t M_{ab}(t)}.
+$$
+
+**Analysis files.** Each enabled profile writes a raw-count CSV beside the trajectory. The header uses one-based bin
+numbers. Rows follow global step order, with zeros for empty bins.
+
+| File            | Header                    | Rows per selected frame        |
+| --------------- | ------------------------- | ------------------------------ |
+| `<stem>-fp.csv` | `step,1,2,...,n`          | One row of neighbor counts     |
+| `<stem>-fc.csv` | `step,1,2,...,n`          | One row of center-shell counts |
+| `<stem>-g.csv`  | `step,quantity,1,2,...,n` | A `cab` row, then a `mab` row  |
+
+`<stem>-analysis.json` records `frames`, `radius`, and an object for each enabled profile (`f_p`, `f_c`, `g`).
+Each object contains `dr`, `bin_edges`, and normalized `values`. CSV column `k` uses edges at array indices `k-1` and
+`k`. The `g` object also records `mode`, `s_max`, `core_radius` where applicable, and pooled integer `cab` and `mab`
+arrays. A zero denominator gives JSON `null`. These files replace the former combined profile and count CSVs.
+
+[border-correction]: https://book.spatstat.org/sample-chapters/chapter07.pdf#page=17
 
 ### Pressure in concentric spheres
 

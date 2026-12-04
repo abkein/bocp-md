@@ -1,8 +1,8 @@
 #include "build_options.hpp"
 #include "core.hpp"
+#include "neighbor_cells.hpp"
 
 #include <algorithm>
-#include <array>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -20,57 +20,6 @@ namespace bocp {
   }
 
   namespace {
-    // A cell is at least min_distance wide, so only its 26 neighbours can
-    // contain a conflicting ion. The density-based lower bound on cell width
-    // limits storage to O(N), even for a very small exclusion distance.
-    class PlacementGrid {
-     public:
-      PlacementGrid(const Vectors& positions, const double radius, const double distance) :
-          positions(&positions), radius(radius), distance_squared(distance * distance),
-          width(std::max(distance, radius / std::cbrt(static_cast<double>(positions.size())))),
-          side(static_cast<std::size_t>(std::ceil(2.0 * radius / width))), heads(side * side * side, -1), next(positions.size(), -1) {}
-
-      [[nodiscard]] bool accepts(const Vec3& point) const noexcept(true) {
-        const auto cell  = coordinates(point);
-        const auto lower = [](const std::size_t i) noexcept(true) {
-          return i == 0 ? 0 : i - 1;
-        };
-        for (auto x = lower(cell[0]); x <= std::min(cell[0] + 1, side - 1); ++x) {
-          for (auto y = lower(cell[1]); y <= std::min(cell[1] + 1, side - 1); ++y) {
-            for (auto z = lower(cell[2]); z <= std::min(cell[2] + 1, side - 1); ++z) {
-              for (auto index = heads[flatten(x, y, z)]; index >= 0; index = next[index]) {
-                const auto delta = point - positions->get(index);
-                if (dot(delta, delta) < distance_squared) { return false; }
-              }
-            }
-          }
-        }
-        return true;
-      }
-
-      void insert(const std::size_t index) noexcept(true) {
-        const auto cell = coordinates(positions->get(index));
-        auto& head      = heads[flatten(cell[0], cell[1], cell[2])];
-        next[index]     = head;
-        head            = static_cast<std::int32_t>(index);
-      }
-
-     private:
-      [[nodiscard]] std::array<std::size_t, 3> coordinates(const Vec3& p) const noexcept(true) {
-        const auto coordinate = [this](const double x) noexcept(true) {
-          return std::min(static_cast<std::size_t>(std::max(0.0, (x + radius) / width)), side - 1);
-        };
-        return {coordinate(p.x), coordinate(p.y), coordinate(p.z)};
-      }
-      [[nodiscard]] std::size_t flatten(const std::size_t x, const std::size_t y, const std::size_t z) const noexcept(true) {
-        return (x * side + y) * side + z;
-      }
-      const Vectors* positions;
-      double radius, distance_squared, width;
-      std::size_t side;
-      std::vector<std::int32_t> heads, next;
-    };
-
     Vec3 uniform_point(std::mt19937_64& engine, std::uniform_real_distribution<double>& uniform, const double radius) {
       const double r          = radius * std::cbrt(uniform(engine));
       const double cosine     = 2.0 * uniform(engine) - 1.0;
@@ -85,14 +34,20 @@ namespace bocp {
         for (std::size_t i = 0; i < positions.size(); ++i) { positions.set(i, uniform_point(engine, uniform, radius)); }
         return;
       }
-      PlacementGrid grid(positions, radius, options.min_distance);
+      NeighborCells cells(positions.size(), radius, options.min_distance);
+      const double min_squared = options.min_distance * options.min_distance;
       for (std::size_t i = 0; i < positions.size(); ++i) {
         bool placed = false;
         for (std::size_t attempt = 0; attempt < options.max_tries; ++attempt) {
           const auto point = uniform_point(engine, uniform, radius);
-          if (!grid.accepts(point)) { continue; }
+          if (cells.any_candidate(point, [&](const std::size_t j) noexcept(true) {
+                const auto delta = point - positions.get(j);
+                return dot(delta, delta) < min_squared;
+              })) {
+            continue;
+          }
           positions.set(i, point);
-          grid.insert(i);
+          cells.insert(i, point);
           placed = true;
           break;
         }
