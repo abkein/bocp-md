@@ -12,16 +12,11 @@ find_package(MPI REQUIRED COMPONENTS CXX)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 find_package(nlohmann_json REQUIRED)
 find_package(adios2 CONFIG REQUIRED COMPONENTS CXX)
-option(BOCP_NATIVE_ARCH "Optimize for the build CPU (requires compatible compute nodes)" OFF)
 option(BOCP_FAST "Use -ffast-math" OFF)
-option(BOCP_CHECK_MPI "Check MPI return codes in per-step force calculations" ON)
 
 # Propagate mode flags to every translation unit, including the tests, so header
 # constexpr values agree across the complete program.
 add_library(bocp_build_options INTERFACE)
-if(BOCP_CHECK_MPI)
-  target_compile_definitions(bocp_build_options INTERFACE BOCP_CHECK_MPI_HOT=1)
-endif()
 if(BOCP_FAST)
   if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     message(FATAL_ERROR "BOCP_FAST requires a GCC- or Clang-compatible compiler")
@@ -44,9 +39,6 @@ target_link_libraries(bocp PRIVATE bocp_force bocp_trajectory nlohmann_json::nlo
 foreach(target bocp_core bocp_force bocp_trajectory bocp_profiles bocp-analyze bocp)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -fno-math-errno -fno-trapping-math)
-    if(BOCP_NATIVE_ARCH)
-      target_compile_options(${target} PRIVATE -march=native)
-    endif()
   endif()
 endforeach()
 

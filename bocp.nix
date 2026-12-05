@@ -6,9 +6,7 @@
   nlohmann_json,
   adios2,
   python3,
-  nativeArch ? false,
   fastMath ? false,
-  checkMpiHot ? true,
 }:
 
 stdenv.mkDerivation {
@@ -47,20 +45,9 @@ stdenv.mkDerivation {
   doCheck = true;
   cmakeFlags = [
     "-DBUILD_TESTING=ON"
-    (lib.cmakeBool "BOCP_NATIVE_ARCH" nativeArch)
     (lib.cmakeBool "BOCP_FAST" fastMath)
-    (lib.cmakeBool "BOCP_CHECK_MPI_HOT" checkMpiHot)
   ];
-  # stdenv also initializes this from the derivation when starting build shells.
-  # An explicit false prevents it from restoring the default value of 1.
-  NIX_ENFORCE_NO_NATIVE = !nativeArch;
-  preConfigure = lib.optionalString nativeArch ''
-    # cc-wrapper can use both the generic and target-qualified variables.
-    for variable in $(compgen -v NIX_ENFORCE_NO_NATIVE); do
-      unset "$variable"
-    done
-  '';
-  preferLocalBuild = nativeArch;
+
   # Local MPI tests need only shared memory, including in the Nix sandbox.
   preCheck = ''
     export OMPI_MCA_btl=self,sm

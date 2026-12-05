@@ -45,7 +45,7 @@ def read_csv(path, expected_fields):
 def read_metadata(path):
     metadata = json.loads(path.with_suffix(".json").read_text())
     assert isinstance(metadata, dict)
-    for field in ["fast_math", "check_mpi_hot", "benchmark"]:
+    for field in ["fast_math", "benchmark"]:
         assert type(metadata[field]) is bool, (field, metadata[field])
     for field in ["particles", "requested_particles", "seed", "mpi_ranks", "omp_threads_per_rank", "dump_every"]:
         assert type(metadata[field]) is int, (field, metadata[field])

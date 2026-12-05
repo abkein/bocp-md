@@ -1,4 +1,3 @@
-#include "../src/build_options.hpp"
 #include "../src/core.hpp"
 #include "../src/force.hpp"
 #include "../src/mpi.hpp"
@@ -112,17 +111,12 @@ namespace {
     require(caught, "Coincident pair was not rejected on every rank");
   }
 
-  void mpi_check_modes() {
+  void mpi_error_handling() {
     bool caught = false;
     try {
-      bocp::mpi_check_hot(MPI_ERR_OTHER, "synthetic hot MPI failure");
+      bocp::mpi_check(MPI_ERR_OTHER, "synthetic MPI failure");
     } catch (const std::runtime_error&) { caught = true; }
-    require(caught == bocp::check_mpi_hot, "Hot MPI checking does not match the CMake option");
-    caught = false;
-    try {
-      bocp::mpi_check(MPI_ERR_OTHER, "synthetic startup MPI failure");
-    } catch (const std::runtime_error&) { caught = true; }
-    require(caught, "Startup MPI checking must remain enabled");
+    require(caught, "MPI errors must be reported");
   }
 }    // namespace
 
@@ -138,7 +132,7 @@ int main(int argc, char** argv) {
     gradient();
     nve();
     invalid_pair();
-    mpi_check_modes();
+    mpi_error_handling();
     if (rank == 0) { std::cout << "MPI force and dynamics tests passed\n"; }
     MPI_Finalize();
     return 0;

@@ -11,11 +11,6 @@ namespace bocp {
   #else
   inline constexpr bool fast_math = false;
   #endif
-  #ifdef BOCP_CHECK_MPI_HOT
-  inline constexpr bool check_mpi_hot = true;
-  #else
-  inline constexpr bool check_mpi_hot = false;
-  #endif
 
   // Input validation also applies in fast-math builds, where the compiler
   // assumes that floating-point expressions are finite.

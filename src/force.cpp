@@ -126,10 +126,9 @@ namespace bocp {
       if (!finite_or_unchecked(sum)) { invalid = 1; }
     }
     int any_invalid = 0;
-    mpi_check_hot(MPI_Allreduce(&invalid, &any_invalid, 1, MPI_INT, MPI_MAX, communicator_), "MPI_Allreduce(force validity)");
+    mpi_check(MPI_Allreduce(&invalid, &any_invalid, 1, MPI_INT, MPI_MAX, communicator_), "MPI_Allreduce(force validity)");
     if (any_invalid) { throw std::runtime_error("Coincident particles or nonfinite Coulomb force; reduce timestep"); }
-    mpi_check_hot(MPI_Allreduce(MPI_IN_PLACE, force.data(), static_cast<int>(force.size()), MPI_DOUBLE, MPI_SUM, communicator_),
-                  "MPI_Allreduce(forces)");
+    mpi_check(MPI_Allreduce(MPI_IN_PLACE, force.data(), static_cast<int>(force.size()), MPI_DOUBLE, MPI_SUM, communicator_), "MPI_Allreduce(forces)");
 
     #pragma omp parallel for default(none) shared(force, state) firstprivate(n) num_threads(threads) schedule(static) reduction(| : invalid)
     for (std::ptrdiff_t k = 0; k < static_cast<std::ptrdiff_t>(3 * n); ++k) {    // NOLINT(modernize-use-integer-sign-comparison)
@@ -145,7 +144,7 @@ namespace bocp {
       // Rank contributions are small metadata; gather them to all ranks so
       // that their final sum also uses compensated accumulation.
       std::vector<double> rank_energies(ranks);
-      mpi_check_hot(MPI_Allgather(&local, 1, MPI_DOUBLE, rank_energies.data(), 1, MPI_DOUBLE, communicator_), "MPI_Allgather(energies)");
+      mpi_check(MPI_Allgather(&local, 1, MPI_DOUBLE, rank_energies.data(), 1, MPI_DOUBLE, communicator_), "MPI_Allgather(energies)");
       Sum total;
       for (double const e : rank_energies) { total.add(e); }
       pair_energy = total.value();

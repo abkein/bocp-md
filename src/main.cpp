@@ -33,7 +33,6 @@ namespace {
         {"model", "direct_coulomb+uniform_background; wall=collision_resolved_specular"},
         {"initialization_rng", "mt19937_64; thermostat_rng=philox4x32-10+box_muller"},
         {"fast_math", bocp::fast_math},
-        {"check_mpi_hot", bocp::check_mpi_hot},
         {"initialization", c.initialization.method == bocp::Initialization::bcc ? "bcc" : "uniform"},
         {"requested_particles", requested_particles},
         {"min_distance", c.initialization.min_distance},
