@@ -28,7 +28,7 @@ namespace {
   nlohmann::json metadata(const bocp::Config& c, const std::size_t requested_particles, const std::size_t bcc_iterations, const int ranks,
                           const int threads, const std::size_t scratch_bytes) {
     nlohmann::json out = {
-        {"bocp_version", "0.2.1"},
+        {"bocp_version", "0.2.2"},
         {"units", "m=q=r_s=1; energy_per_ion; time=tau_0"},
         {"model", "direct_coulomb+uniform_background; wall=collision_resolved_specular"},
         {"initialization_rng", "mt19937_64; thermostat_rng=philox4x32-10+box_muller"},
