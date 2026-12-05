@@ -45,7 +45,7 @@ def read_csv(path, expected_fields):
 def read_metadata(path):
     metadata = json.loads(path.with_suffix(".json").read_text())
     assert isinstance(metadata, dict)
-    for field in ["fast_math", "benchmark"]:
+    for field in ["fast_math", "dump_async", "benchmark"]:
         assert type(metadata[field]) is bool, (field, metadata[field])
     for field in ["particles", "requested_particles", "seed", "mpi_ranks", "omp_threads_per_rank", "dump_every"]:
         assert type(metadata[field]) is int, (field, metadata[field])
@@ -289,6 +289,7 @@ def main():
         [*base, "--dump-every", "-1"],
         [*base, "--dump-output", "ignored.bp"],
         [*base, "--dump-equilibration"],
+        [*base, "--dump-async"],
         ["--particles", "2", "--benchmark", "--dump-every", "2"],
     ]
     for options in invalid:
@@ -498,6 +499,7 @@ def main():
             "--dump-every",
             "2",
             "--dump-equilibration",
+            "--dump-async",
             "--threads",
             "1",
             "--output",
@@ -505,6 +507,7 @@ def main():
             "--overwrite",
         ]
     )
+    assert read_metadata(output)["dump_async"]
     verified = invoke(["verify", str(output.with_suffix(".bp"))], binary=args.trajectory_check)
     saved = {int(row["step"]): row for row in csv.DictReader(verified.stdout.splitlines())}
     assert list(saved) == [0, 2, 4, 5, 7, 9, 11, 12]

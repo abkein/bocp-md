@@ -13,7 +13,7 @@ namespace bocp {
 
   class ForceCalculator {
    public:
-    static constexpr std::size_t tile_size = 256;
+    static constexpr std::size_t tile_size = BOCP_FORCE_TILE_SIZE;
     ForceCalculator(const std::size_t n, MPI_Comm communicator, const int threads);
     // Updates all forces, including the background. Returns TOTAL pair energy
     // if requested, and zero otherwise. All ranks must use the same energy flag.

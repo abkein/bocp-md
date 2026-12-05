@@ -65,58 +65,67 @@ regression tests.
 
 ## Build and test
 
-On this NixOS machine, the flake follows `/home/kein/nixos-configuration` for nixpkgs and flake-utils. The Nix package
-runs the tests as part of its build:
+Choose a Nix package. Both install `bocp` and `bocp-analyze` and run the test suite.
 
 ```sh
-nix build .#bocp
-./result/bin/bocp --help
+nix build .#bocp       # Standard Release build
+nix build .#bocp-pgo   # GCC Release build with profile-guided optimization
 ```
 
-For development, keep build artifacts outside the source directory:
+The PGO package trains on generated data during the build. It runs a force benchmark, sparse and dense MD, three
+pressure grids, and a combined pressure and radial analysis. Seven sequential launches use one MPI rank and two OpenMP
+threads. GCC collects counters with atomic updates and uses them in the final build. For a Nix overlay or a direct
+`callPackage` consumer, select the same package with `bocp.override { enablePgo = true; }`.
+
+The optional Nix argument `arch` sets `NIX_CFLAGS_COMPILE=-march=<arch>` for the whole build. For Fisher's EPYC 7301,
+the following command targets Zen 1 in both PGO passes. The build host must be able to run the resulting instructions
+for training and tests.
+
+```sh
+nix build --impure --expr '(builtins.getFlake (toString ./.)).packages.x86_64-linux.bocp-pgo.override { arch = "znver1"; }'
+```
+
+For development, choose a persistent build directory and enter the development shell.
 
 ```sh
 nix develop
-cmake -S . -B /home/kein/codex-files/bocp-md/build -DCMAKE_BUILD_TYPE=Release
-cmake --build /home/kein/codex-files/bocp-md/build --parallel 4
-ctest --test-dir /home/kein/codex-files/bocp-md/build --output-on-failure
+build_dir=/home/kein/codex-files/bocp-md/build
+cmake -S . -B "${build_dir}" -DCMAKE_BUILD_TYPE=Release
+cmake --build "${build_dir}" --parallel 4
+ctest --test-dir "${build_dir}" --output-on-failure
 ```
 
-On the cluster, load its C++ compiler, CMake, and MPI modules, then use the same CMake commands with a persistent build
-path available there. Select its wrapper explicitly if necessary with `-DCMAKE_CXX_COMPILER=mpicxx`. Python 3.10+ is
-needed only for tests. The two executables require nlohmann/json and ADIOS2 with its C++ BP5 engine. The Nix package
-and development shell provide both libraries. Always launch with the
-MPI installation against which the executable was linked. The core requests `MPI_THREAD_FUNNELED`, with all MPI calls
-on the main thread.
-
-Build controls and their `bocp.nix` arguments are:
-
-| CMake option         | Nix argument  | Default     | Effect                                               |
-| -------------------- | ------------- | ----------- | ---------------------------------------------------- |
-| `BOCP_NATIVE_ARCH`   | `nativeArch`  | OFF / false | Compile for the build machine with `-march=native`   |
-| `BOCP_FAST`          | `fastMath`    | OFF / false | Enable `-ffast-math` and skip finiteness diagnostics |
-| `BOCP_CHECK_MPI_HOT` | `checkMpiHot` | ON / true   | Check MPI return codes in the per-step force kernel  |
-
-`bocp::fast_math` follows the compiler's `__FAST_MATH__` macro, including compiler flags supplied outside CMake. Fast
-mode changes floating-point semantics and omits NaN/Inf checks, including input finiteness checks; use finite inputs and
-validate accuracy at the chosen timestep. The compiler may reassociate sums, so compensated summation is no longer
-guaranteed in that mode. See the [GCC option description](https://gcc.gnu.org/onlinedocs/gcc/Optimize-Options.html).
-Zero-separation and geometry checks remain. `bocp::check_mpi_hot` controls only MPI return-code handling in the force
-calculation (also when called by a benchmark); the collectives and numerical validity reductions still execute. Startup,
-initialization broadcasts, and benchmark timing collectives always check their MPI return codes. The output records both
-effective flags. Floating-point exception traps are not supported.
-
-For example, a Nix build with all performance options enabled is:
+To build with PGO directly, use GCC and keep the same build directory, compiler, and target flags for both passes.
+The training target refreshes the counters in `pgo-data/` and writes its generated trajectories in `pgo-training/`
+under that build directory.
 
 ```sh
-nix build --impure --expr '(builtins.getFlake (toString ./.)).packages.x86_64-linux.bocp.override {
-  nativeArch = true; fastMath = true; checkMpiHot = false;
-}'
+build_dir=/home/kein/codex-files/bocp-md/build-pgo
+cmake -S . -B "${build_dir}" -DCMAKE_BUILD_TYPE=Release -DBOCP_PGO_MODE=generate
+cmake --build "${build_dir}" --parallel 4 --target train-pgo
+cmake -S . -B "${build_dir}" -DBOCP_PGO_MODE=use
+cmake --build "${build_dir}" --parallel 4
+ctest --test-dir "${build_dir}" --output-on-failure
 ```
 
-Native Nix builds unset `NIX_ENFORCE_NO_NATIVE` and its target-qualified variants before configuring and compiling,
-and prefer local builds. The resulting executable requires a CPU compatible with the build host. For a manual native
-CMake build inside `nix develop`, unset those variables in that shell as well. The default package remains portable.
+On a cluster, load CMake, a C++23 compiler, MPI, OpenMP, nlohmann/json and ADIOS2 with BP5 C++ support. Python 3.10+
+is needed for the tests. Select the MPI compiler wrapper with `-DCMAKE_CXX_COMPILER=mpicxx` if needed. Run both the
+training and the installed executables with their matching MPI installation. The core requests `MPI_THREAD_FUNNELED`.
+
+Release builds enable interprocedural optimization (IPO/LTO) when the toolchain supports it. By default both Nix
+variants use the toolchain's target architecture, strict floating point and checked force-kernel MPI calls. On x86 with
+GCC, standard Release builds prefer 256-bit vectors for force evaluation where the target ISA permits them. PGO uses
+GCC's own width selection in both passes. On four Fisher EPYC 7301 nodes with 100,000 ions, the December 2026 study
+measured 0.229 s per force evaluation with the wider IPO build and 0.161 s with default-width IPO plus PGO.
+
+| CMake setting          | Nix argument    | Default         | Effect                                                       |
+| ---------------------- | --------------- | --------------- | ------------------------------------------------------------ |
+| `BOCP_PGO_MODE`        | `enablePgo`     | `off` / `false` | Train with `generate`, then build with `use`                 |
+| `BOCP_FORCE_TILE_SIZE` | `forceTileSize` | 256             | Force tile side length in ions                               |
+| `BOCP_FAST`            | `fastMath`      | OFF / false     | Enable `-ffast-math` and skip intermediate finiteness checks |
+
+Fast math permits reassociation, which affects compensated sums. The run JSON records the compiler's effective
+`fast_math` setting and reports `check_mpi_hot` as true.
 
 Tests cover independent force and energy references, finite-difference gradients, internal-force cancellation, harmonic
 and Coulomb integration, wall geometry and time reversal, Langevin statistics, initialization statistics, invalid
@@ -157,12 +166,13 @@ uniform initialization.
 Each run writes metadata to a separate JSON file beside the main CSV, replacing its extension with `.json` (for example,
 `--output runs/example.csv` produces `runs/example.json`; an extensionless `runs/example` also produces
 `runs/example.json`). This applies to simulations and benchmarks. The JSON records units, run parameters, seed, thread
-layout, memory requirements, initialization, and trajectory settings (`dump_every`, `dump_output`, and
+layout, memory requirements, initialization, and trajectory settings (`dump_every`, `dump_output`, `dump_async`, and
 `dump_equilibration`).
 
 Metadata is written after initialization, before the first force evaluation. On successful completion, the JSON is
-updated with the total `elapsed_seconds`. All output paths must identify different files; `--overwrite` applies to
-the JSON, main CSV, and trajectory. Existing output paths are checked before any file is opened.
+updated with the total `elapsed_seconds`, including trajectory close. All output paths must identify different files;
+`--overwrite` applies to the JSON, main CSV, and trajectory. Existing output paths are checked before any file is
+opened.
 
 CSV files contain only a column header and data rows, without `#` comments or a footer. The main simulation CSV columns
 are:
@@ -224,6 +234,10 @@ The dump stride is independent of the scalar sample interval. The trajectory con
 every Kth production step, and the final state exactly once. Add `--dump-equilibration` to include initial and
 intermediate equilibration frames. The shared boundary belongs to production. Set `--dump-output PATH` to choose
 the BP dataset directory. Without a dump stride the driver writes only scalar output and metadata.
+
+For dense dumps, `--dump-async` overlaps BP5 writes with the next integration step. Synchronous writes are the
+default. In the Fisher every-step test, asynchronous writes reduced the 95th-percentile step from 1.406 to 1.192 s.
+Full launch times through close were similar. Use the final JSON elapsed time when comparing the two modes.
 
 Schema version 1 records `bocp_trajectory_version`, `units`, the actual `particles` count, `radius`, and `dt` as
 attributes. Each frame has global `step`, `phase_step`, `phase` (0 for equilibration and 1 for production), and `time`.
@@ -338,12 +352,27 @@ $-\mathbf r_i$. Summing the existing total forces over selected ions would incor
 
 For the outer sphere the analyzer uses the equivalent full virial $\sum_i \mathbf r_i\cdot\mathbf F_i$ from the
 saved conservative forces. For the inner spheres it evaluates each eligible pair once and adds its energy to the
-smallest sphere containing both ions. Summing from smaller to larger spheres then gives every enclosed virial.
+smallest sphere containing both ions. The analyzer groups coordinates by shell, ordered from the wall inward. All
+later ions in a row form pairs in the same bin, so the loop sums contiguous coordinates in SIMD blocks of 128 pairs.
+Compensated sums combine the blocks. Summing from smaller to larger spheres then gives every enclosed virial.
 
 ## Four-node benchmarks
 
-The target is four nodes, each with 32 physical CPU cores. Start with physical cores rather than SMT threads. The
-following commands assume an allocation containing all four nodes, a shared executable path, and Open MPI. Its
+Fisher's medium nodes have 32 physical cores. The measured four-node MD layout uses four MPI ranks per node and eight
+OpenMP threads per rank. With Slurm, request one hardware thread per core on the allocation and on the actual job step.
+The following step uses Fisher's PMI2 launcher inside such a four-node allocation.
+
+```sh
+export OMP_NUM_THREADS=8 OMP_PLACES=cores OMP_PROC_BIND=close
+srun --mpi=pmi2 --nodes=4 --ntasks=16 --ntasks-per-node=4 --cpus-per-task=8 --hint=nomultithread \
+    bocp --particles 100000 --benchmark --output force.csv
+```
+
+The original Fisher step with `--cpu-bind=cores` placed 32 workers on 16 physical cores per node. Correcting placement
+reduced the same binary's 100,000-ion force time from 0.377 to 0.250 s on four nodes. For pressure analysis, choose
+the rank count with the frame count in mind. Each rank processes a complete frame at a time.
+
+The following commands assume an allocation containing all four nodes, a shared executable path, and Open MPI. Its
 [launch documentation](https://docs.open-mpi.org/en/v5.0.10/man-openmpi/man1/mpirun.1.html) describes process mapping,
 binding, and environment export. Adapt the allocation mechanism to the site's scheduler.
 
@@ -381,12 +410,14 @@ There are 44,999,850,000 distinct pairs for 300,000 ions and 244,999,650,000 for
 quadratic, with one new force evaluation per Verlet step after initialization. No cluster throughput is assumed by the
 program.
 
-Positions, velocities, and forces are replicated on each rank. The triangular pair matrix uses 256-by-256 tiles,
-assigned cyclically across ranks and statically across threads. Each thread has a private force buffer; the merged
-forces are summed with `MPI_Allreduce`. This avoids force-update atomics and quadratic storage. All ranks advance
-identical state, including identically indexed thermostat noise. Different layouts may change floating-point summation
-order, so long chaotic trajectories are not expected to match bit for bit. Identical seeds reproduce initialization
-within the same C++ standard-library implementation; cross-library bitwise identity is not promised.
+Positions, velocities, and forces are replicated on each rank. The triangular pair matrix defaults to 256-by-256 tiles.
+For sustained 10,000-ion runs, a 128-wide build improved load balance on four Fisher nodes and reduced force time from
+3.40 to 3.12 ms. At 100,000 ions the timing ranges overlapped. Tiles are assigned cyclically across ranks and statically
+across threads. Each thread has a private force buffer; the merged forces are summed with `MPI_Allreduce`. This avoids
+force-update atomics and quadratic storage. All ranks advance identical state, including identically indexed thermostat
+noise. Different layouts may change floating-point summation order, so long chaotic trajectories are not expected to
+match bit for bit. Identical seeds reproduce initialization within the same C++ standard-library implementation;
+cross-library bitwise identity is not promised.
 
 Ignoring MPI/runtime overhead, memory per rank is approximately `24*N*(threads+3)` bytes. At 700,000 ions this is about
 561 MiB for one rank with 32 threads, or 176 MiB per rank with eight threads (705 MiB per node with four ranks). The

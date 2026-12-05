@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstddef>
 #include <numbers>
+#include <numeric>
 #include <omp.h>
 #include <span>
 #include <stdexcept>
@@ -59,22 +61,45 @@ namespace bocp {
     }
     pressures[0] = full.value() / (3.0 * spheres[0].volume);
     if (interior.size() > 1) {
-      const int threads = std::min(omp_get_max_threads(), static_cast<int>(interior.size()));
+      // Bucket from the outer interior shell towards the center. For a < b,
+      // the outer ion a then determines the shared sphere for the entire row.
+      const auto count = interior.size();
+      std::vector<std::size_t> next(spheres.size());
+      for (const auto& member : interior) { ++next[member.sphere]; }
+      std::exclusive_scan(next.begin(), next.end(), next.begin(), std::size_t{0});
+      Vectors packed(count);
+      std::vector<std::size_t> shell(count);
+      for (const auto& member : interior) {
+        const auto dest = next[member.sphere]++;
+        packed.set(dest, state.position.get(member.ion));
+        shell[dest] = member.sphere;
+      }
+      const auto* px    = packed.x();
+      const auto* py    = packed.y();
+      const auto* pz    = packed.z();
+      const int threads = std::min(omp_get_max_threads(), static_cast<int>(count));
       std::vector<std::vector<Sum>> pair_bins(threads, std::vector<Sum>(spheres.size()));
       int invalid = 0;
-      #pragma omp parallel for default(none) shared(pair_bins, interior, state) num_threads(threads) schedule(static, 1) reduction(| : invalid)
-      for (std::size_t a = 0; a < interior.size(); ++a) {
-        auto& local           = pair_bins[omp_get_thread_num()];
-        const auto [i, inner] = interior[a];
-        const auto p          = state.position.get(i);
-        for (auto b = a + 1; b < interior.size(); ++b) {
-          const auto [j, other] = interior[b];
-          const double distance = norm(p - state.position.get(j));
-          if (distance > 0) {
-            local[std::min(inner, other)].add(1.0 / distance);
-          } else {
-            invalid = 1;
+      #pragma omp parallel for default(none) shared(pair_bins, shell) firstprivate(px, py, pz, count) num_threads(threads) schedule(static, 1) \
+          reduction(| : invalid)
+      for (std::size_t a = 0; a < count; ++a) {
+        auto& bin      = pair_bins[omp_get_thread_num()][shell[a]];
+        const double x = px[a], y = py[a], z = pz[a];
+        constexpr std::size_t block_size = 128;
+        for (auto begin = a + 1; begin < count; begin += block_size) {
+          const auto end      = std::min(count, begin + block_size);
+          double block_energy = 0.0;
+          int bad_pair        = 0;
+          #pragma omp simd reduction(+ : block_energy) reduction(| : bad_pair)
+          for (auto b = begin; b < end; ++b) {
+            const double dx = x - px[b], dy = y - py[b], dz = z - pz[b];
+            const double r2       = dx * dx + dy * dy + dz * dz;
+            bad_pair             |= static_cast<int>(!(r2 > 0.0));
+            const double safe_r2  = r2 > 0.0 ? r2 : 1.0;
+            block_energy         += 1.0 / std::sqrt(safe_r2);
           }
+          bin.add(block_energy);
+          invalid |= bad_pair;
         }
       }
       if (invalid != 0) { throw std::runtime_error("Coincident ions in trajectory"); }

@@ -97,6 +97,12 @@ namespace {
     const auto changed = bocp::sphere_pressures(state, spheres);
     for (std::size_t s = 16; s < p.size(); ++s) { close(changed[s], p[s], "Exterior ion leaked into inner-sphere pressure"); }
     require(changed[0] != p[0], "Exterior-ion test must change the whole-system pressure");
+    state.position.set(1, state.position.get(0));
+    bool caught = false;
+    try {
+      bocp::sphere_pressures(state, spheres);
+    } catch (const std::runtime_error&) { caught = true; }
+    require(caught, "Coincident interior ions must be rejected during pressure accumulation");
   }
 }    // namespace
 

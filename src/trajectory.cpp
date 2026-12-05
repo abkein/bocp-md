@@ -50,9 +50,10 @@ namespace bocp {
     }
   }
 
-  TrajectoryWriter::TrajectoryWriter(const std::string& path, const std::size_t particles, const double radius, const double dt,
-                                     const bool overwrite) : io_(adios_.DeclareIO("trajectory")), particles_(particles) {
+  TrajectoryWriter::TrajectoryWriter(const std::string& path, const std::size_t particles, const double radius, const double dt, const bool overwrite,
+                                     const bool async) : io_(adios_.DeclareIO("trajectory")), particles_(particles) {
     io_.SetEngine("BP5");
+    if (async) { io_.SetParameter("AsyncWrite", "true"); }
     io_.DefineAttribute("bocp_trajectory_version", schema_version);
     io_.DefineAttribute<std::string>("units", "m=q=r_s=1; time=tau_0");
     io_.DefineAttribute("particles", static_cast<std::uint64_t>(particles));

@@ -16,7 +16,7 @@ namespace bocp {
     std::string output = "bocp.csv";
     std::string metadata_output;
     std::uint64_t dump_every{};
-    bool dump_equilibration{};
+    bool dump_equilibration{}, dump_async{};
     std::string dump_output;
     InitializationOptions initialization{};
   };

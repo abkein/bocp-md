@@ -60,6 +60,7 @@ namespace {
         {"system_pressure_definition", "p0 plus signed wall-on-ion impulse virial / (3 V sample_duration); wall term zero at phase start"},
         {"dump_every", c.dump_every},
         {"dump_equilibration", c.dump_equilibration},
+        {"dump_async", c.dump_async},
         {"dump_output", c.dump_output},
     };
     return out;
@@ -128,7 +129,8 @@ namespace {
     if (rank == 0) {
       run_metadata = metadata(config, requested_particles, initialization[1], ranks, threads, forces.scratch_bytes());
       if (config.dump_every != 0U) {
-        trajectory = std::make_unique<bocp::TrajectoryWriter>(config.dump_output, config.particles, radius, config.dt, config.overwrite);
+        trajectory =
+            std::make_unique<bocp::TrajectoryWriter>(config.dump_output, config.particles, radius, config.dt, config.overwrite, config.dump_async);
       }
       metadata_output->write(run_metadata.dump(2) + '\n');
       if (config.initialization.method == bocp::Initialization::bcc) {
@@ -212,9 +214,9 @@ namespace {
     }
     bocp::mpi_check(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(finish)");
     if (rank == 0) {
-      run_metadata["elapsed_seconds"] = MPI_Wtime() - start;
       output->close();
       if (trajectory) { trajectory->close(); }
+      run_metadata["elapsed_seconds"] = MPI_Wtime() - start;
       metadata_output->replace(run_metadata.dump(2) + '\n');
       metadata_output->close();
       std::cerr << "Output: " << config.output << '\n';

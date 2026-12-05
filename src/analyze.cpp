@@ -248,6 +248,7 @@ namespace {
     }
 
     void write_summary(const bocp::ProfileGrids& grids, const bocp::ProfileCounts& totals, const std::size_t frames) {
+      if (!summary) { return; }
       nlohmann::json result = {{"frames", frames}, {"radius", grids.radius}};
       if (fp) { result["f_p"] = profile_summary(grids.fp, totals.fp, frames); }
       if (fc) { result["f_c"] = profile_summary(grids.fc, totals.fc, frames); }
@@ -287,7 +288,7 @@ namespace {
                       const std::uint64_t step, const int source, const int rank) {
     if (counts.empty()) { return; }
     to_writer(counts, MPI_UINT64_T, source, rank);
-    if (rank != 0) { return; }
+    if (!file) { return; }
     std::ostringstream row;
     row << step;
     if (!quantity.empty()) { row << ',' << quantity; }
@@ -341,7 +342,7 @@ namespace {
         collect_counts(counts.mab, totals.mab, output.g, "mab", step, source, rank);
         if ((options.spheres != 0U) && reader.phases()[frame] == 1) {
           to_writer(pressures, MPI_DOUBLE, source, rank);
-          if (rank == 0) {
+          if (output.pressure) {
             std::ostringstream row;
             row << std::setprecision(17) << step;
             for (const auto p : pressures) { row << ',' << p; }
@@ -351,7 +352,7 @@ namespace {
       }
     }
     if (rank == 0) {
-      if (options.profiles()) { output.write_summary(grids, totals, frames.size()); }
+      output.write_summary(grids, totals, frames.size());
       output.close();
     }
   }

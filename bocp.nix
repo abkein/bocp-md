@@ -6,9 +6,16 @@
   nlohmann_json,
   adios2,
   python3,
+  mpiCheckPhaseHook,
+  arch ? null,
   fastMath ? false,
+  enablePgo ? false,
+  forceTileSize ? 256,
 }:
 
+assert lib.assertMsg (
+  !enablePgo || (stdenv.cc.isGNU && stdenv.buildPlatform.canExecute stdenv.hostPlatform)
+) "BOCP PGO needs GCC and a build machine that can run the training executables";
 stdenv.mkDerivation {
   pname = "bocp";
   version = "0.2.1";
@@ -24,18 +31,20 @@ stdenv.mkDerivation {
         type == "directory"
         && builtins.elem name [
           "src"
+          "cmake"
           "include"
           "bocp"
           "tests"
         ]
       )
       || builtins.elem name [ "CMakeLists.txt" ]
+      || lib.hasSuffix ".cmake" name
       || lib.hasSuffix ".cpp" name
       || lib.hasSuffix ".hpp" name
       || lib.hasSuffix ".py" name;
   };
 
-  nativeBuildInputs = [ cmake ];
+  nativeBuildInputs = [ cmake ] ++ lib.optional enablePgo mpiCheckPhaseHook;
   buildInputs = [
     mpi
     nlohmann_json
@@ -43,10 +52,21 @@ stdenv.mkDerivation {
   ];
   nativeCheckInputs = [ python3 ];
   doCheck = true;
+  env = lib.optionalAttrs (arch != null) { NIX_CFLAGS_COMPILE = "-march=${arch}"; };
   cmakeFlags = [
     "-DBUILD_TESTING=ON"
     (lib.cmakeBool "BOCP_FAST" fastMath)
+    (lib.cmakeFeature "BOCP_FORCE_TILE_SIZE" (toString forceTileSize))
+    (lib.cmakeFeature "BOCP_PGO_MODE" (if enablePgo then "generate" else "off"))
   ];
+  preBuild = lib.optionalString enablePgo ''
+    (
+      setupMpiCheck
+      export OMPI_MCA_btl=self
+      cmake --build . --target train-pgo --parallel "$NIX_BUILD_CORES"
+    )
+    cmake . -DBOCP_PGO_MODE=use
+  '';
 
   # Local MPI tests need only shared memory, including in the Nix sandbox.
   preCheck = ''

@@ -23,47 +23,36 @@
       ...
     }@inputs:
     {
-      overlays.default = final: prev: {
-        bocp = final.callPackage ./bocp.nix {
-          nativeArch = true;
-          fastMath = true;
-          checkMpiHot = false;
-        };
+      overlays.default = final: _prev: {
+        bocp = final.callPackage ./bocp.nix { };
+        bocp-pgo = final.bocp.override { enablePgo = true; };
       };
     }
     // (flake-utils.lib.eachDefaultSystem (
       system:
       let
-        pkgs = import nixpkgs { inherit system; };
-
-        bocp = pkgs.callPackage ./bocp.nix {
-          nativeArch = true;
-          fastMath = true;
-          checkMpiHot = false;
+        pkgs = import nixpkgs {
+          inherit system;
+          overlays = [ self.overlays.default ];
         };
+        pgoPackage = pkgs.lib.optionalAttrs pkgs.stdenv.cc.isGNU { inherit (pkgs) bocp-pgo; };
         treefmtEval = (inputs.treefmt-nix.lib.evalModule pkgs ./treefmt.nix).config.build;
       in
       {
         formatter = treefmtEval.wrapper;
         checks = {
-          default = bocp;
+          default = pkgs.bocp;
           formatting = treefmtEval.check self;
-        };
+        }
+        // pgoPackage;
         packages = {
-          inherit bocp;
-          default = bocp;
-        };
+          inherit (pkgs) bocp;
+          default = pkgs.bocp;
+        }
+        // pgoPackage;
         devShells.default = pkgs.mkShell {
-          inputsFrom = [ bocp ];
+          inputsFrom = [ pkgs.bocp ];
           packages = [ pkgs.python3 ];
-          NIX_ENFORCE_NO_NATIVE = false;
-          preConfigure = ''
-            # cc-wrapper can use both the generic and target-qualified variables.
-            for variable in $(compgen -v NIX_ENFORCE_NO_NATIVE); do
-              unset "$variable"
-            done
-          '';
-          preferLocalBuild = true;
         };
       }
     ));

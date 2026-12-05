@@ -40,6 +40,10 @@ namespace bocp {
         c.dump_equilibration = true;
         continue;
       }
+      if (option == "--dump-async") {
+        c.dump_async = true;
+        continue;
+      }
       const bool known = option == "--particles" || option == "--gamma" || option == "--dt" || option == "--equil-steps" || option == "--steps"
                       || option == "--seed" || option == "--friction" || option == "--sample-every" || option == "--output" || option == "--threads"
                       || option == "--benchmark-repeats" || option == "--init" || option == "--min-distance" || option == "--max-tries"
@@ -127,8 +131,8 @@ namespace bocp {
     if (seen.contains("--dump-every") && (c.benchmark || c.dump_every == 0)) {
       throw std::invalid_argument("--dump-every requires a positive stride and a simulation run");
     }
-    if ((seen.contains("--dump-output") || c.dump_equilibration) && (c.dump_every == 0U)) {
-      throw std::invalid_argument("--dump-output and --dump-equilibration require --dump-every");
+    if ((seen.contains("--dump-output") || c.dump_equilibration || c.dump_async) && (c.dump_every == 0U)) {
+      throw std::invalid_argument("--dump-output, --dump-equilibration and --dump-async require --dump-every");
     }
     if (c.dump_every != 0U) {
       if (!seen.contains("--dump-output")) { c.dump_output = std::filesystem::path(main_path).replace_extension(".bp").string(); }
@@ -182,6 +186,7 @@ Options:
   --dump-every K         Save a BP5 frame every K production steps (default off)
   --dump-output PATH     Trajectory dataset (default <output stem>.bp)
   --dump-equilibration   Include equilibration frames at the same stride
+  --dump-async           Overlap BP5 writes with integration (requires --dump-every)
   --overwrite            Explicitly permit replacement of existing output
   --benchmark            Time force evaluations of a fixed random configuration
   --benchmark-repeats K  Timed evaluations, after one warmup (default 3)
