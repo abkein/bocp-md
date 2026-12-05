@@ -116,6 +116,36 @@ namespace bocp {
     }
   }
 
+  std::vector<FrameSample> TrajectoryReader::sample_intervals() {
+    const auto dt = attribute<double>(io_, "dt");
+    if (!finite_binary64(dt) || dt <= 0) { throw std::runtime_error("Invalid trajectory timestep"); }
+    const auto phase_steps = scalar_series<std::uint64_t>(io_, engine_, "phase_step");
+    const auto times       = scalar_series<double>(io_, engine_, "time");
+    const auto impulses    = scalar_series<double>(io_, engine_, "cumulative_wall_impulse");
+    std::vector<FrameSample> samples;
+    samples.reserve(steps_.size());
+    for (std::size_t i = 0; i < steps_.size(); ++i) {
+      if (!finite_binary64(times[i]) || times[i] < 0 || !finite_binary64(impulses[i]) || impulses[i] < 0
+          || (i != 0 && impulses[i] < impulses[i - 1])) {
+        throw std::runtime_error("Invalid trajectory time or cumulative wall impulse");
+      }
+      double wall_virial = 0.0;
+      if (i == 0 || phases_[i] != phases_[i - 1]) {
+        if (phase_steps[i] != 0) { throw std::runtime_error("Missing trajectory phase start for wall impulse interval"); }
+      } else {
+        const auto stride = steps_[i] - steps_[i - 1];
+        if (phase_steps[i] < stride || phase_steps[i] - stride != phase_steps[i - 1]) {
+          throw std::runtime_error("Inconsistent trajectory phase steps");
+        }
+        const double duration = static_cast<double>(stride) * dt;
+        wall_virial           = -radius_ * (impulses[i] - impulses[i - 1]) / duration;
+        if (!finite_binary64(duration) || !finite_binary64(wall_virial)) { throw std::runtime_error("Invalid trajectory wall impulse interval"); }
+      }
+      samples.push_back({.phase_step = phase_steps[i], .time = times[i], .wall_virial = wall_virial});
+    }
+    return samples;
+  }
+
   void TrajectoryReader::read(const std::size_t frame, Vectors& positions, Vectors* velocities, Vectors* forces) {
     const auto get = [&](const std::string& name, Vectors& target) {
       auto variable = io_.InquireVariable<double>(name);

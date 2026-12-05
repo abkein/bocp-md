@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace bocp {
@@ -75,8 +77,13 @@ namespace bocp {
   struct Observables {
     double temperature, kinetic, pair, background, background_self;
     double electrostatic, total, pressure;
+    using Values = std::array<double, 8>;
+    [[nodiscard]] Values values() const noexcept(true) {
+      return {temperature, kinetic, pair, background, background_self, electrostatic, total, pressure};
+    }
   };
   // wall_virial is the signed wall-on-ion impulse virial per unit simulation time.
-  Observables observe(const State& state, const double pair_energy, const double wall_virial = 0.0) noexcept(true);
+  // With no supplied pair energy, recover it from the saved conservative forces.
+  Observables observe(const State& state, const std::optional<double> pair_energy, const double wall_virial = 0.0) noexcept(true);
 
 }    // namespace bocp

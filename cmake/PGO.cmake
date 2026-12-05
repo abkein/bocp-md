@@ -49,7 +49,7 @@ if(BOCP_PGO_MODE STREQUAL "generate")
     COMMAND ${analyzer} sparse.bp --pressure-spheres 1 --output-prefix outer --overwrite
     COMMAND ${analyzer} sparse.bp --pressure-spheres 220 --output-prefix p220 --overwrite
     COMMAND ${analyzer} dense.bp --pressure-spheres 880 --output-prefix p880 --overwrite
-    COMMAND ${analyzer} sparse.bp --pressure-spheres 29 --fc-bins 29 --fp-dr .25
+    COMMAND ${analyzer} sparse.bp --whole-system --pressure-spheres 29 --fc-bins 29 --fp-dr .25
       --g-dr .25 --g-smax 2 --g-mode core --g-core-radius 8 --output-prefix mixed --overwrite
     WORKING_DIRECTORY "${training_dir}"
     DEPENDS bocp bocp-analyze VERBATIM USES_TERMINAL)

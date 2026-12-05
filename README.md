@@ -3,7 +3,7 @@
 C++23 molecular dynamics for ions in a reflecting sphere with a uniform neutralizing background, based on the BOCP model
 in [bocp.tex](bocp.tex). MPI distributes exact Coulomb pair evaluations across nodes; OpenMP distributes them across
 threads. The `bocp` driver writes scalar diagnostics and optional BP5 trajectories. The `bocp-analyze` utility
-computes radial distributions and concentric-sphere pressures from saved frames.
+computes whole-system observables, radial distributions and concentric-sphere pressures from saved frames.
 
 ## Physical model
 
@@ -248,9 +248,30 @@ the total outward normal momentum delivered to the wall since the start of the r
 frames to obtain the impulse over their interval.
 
 The analyzer reads production frames by default. Use inclusive `--first-step` and `--last-step` bounds to select a
-window in global MD steps. `--include-equilibration` includes saved equilibration frames in radial profiles. MPI
-ranks process different frames and per-frame output follows increasing step order. Both analyses can run in one
-invocation.
+window in global MD steps. `--include-equilibration` includes saved equilibration frames in whole-system observables
+and radial profiles. MPI ranks process different frames and write results in increasing step order.
+
+### Whole-system observables at dump steps
+
+```sh
+bocp-analyze run.bp --whole-system
+```
+
+`run-whole-system.csv` contains one row per selected frame with the driver's phase, step, phase step, simulation time,
+temperature, six per-ion energies and whole-system pressure. The driver alone records its runtime column
+`elapsed_seconds`. Use `--output-prefix PATH` to choose another output stem. You can combine `--whole-system` with
+radial profiles and `--pressure-spheres` in the same invocation.
+
+All physical quantities come from the BP5 trajectory. The saved velocity gives the instantaneous
+$T=\sum_i |\mathbf v_i|^2/(3N)$. Define $W=\sum_i\mathbf r_i\cdot\mathbf F_i$ using the saved conservative forces.
+For Coulomb pairs the pair virial equals the pair energy, and the background force is $-\mathbf r_i$. This gives
+$U_{\rm pair}=W+\sum_i|\mathbf r_i|^2$ in a single pass over the ions.
+
+The whole-system pressure uses $(3NT+W-R\,\Delta J/\Delta t)/(3V)$, where $\Delta J$ is the increase in cumulative
+outward wall impulse since the preceding dump in the same phase. The first row of a filtered window still uses that
+preceding dump. At phase step zero the wall term is zero. Driver and analyzer pressures agree to roundoff when their
+sampling intervals coincide. With different intervals, each averages wall impulses over its own interval. Inner-sphere
+pressures use the local velocity sum from the same frame.
 
 ### Radial distributions
 

@@ -79,6 +79,18 @@ def main():
     def pressure_csv(output):
         return output.with_name(output.stem + "-pressure.csv")
 
+    def check_system_rows(offline, driver):
+        for actual, expected in zip(offline, driver, strict=True):
+            for field in ("phase", "step", "phase_step", "time"):
+                assert actual[field] == expected[field], (field, actual, expected)
+            for field in SIMULATION_FIELDS[4:-1]:
+                assert math.isclose(float(actual[field]), float(expected[field]), abs_tol=3e-11, rel_tol=3e-11), (
+                    actual["step"],
+                    field,
+                    actual[field],
+                    expected[field],
+                )
+
     assert "--particles" in invoke(["--help"], ranks=2).stdout
     base = [
         "--particles",
@@ -104,12 +116,14 @@ def main():
         rows = read_csv(output, SIMULATION_FIELDS)
         metadata = read_metadata(output)
         assert metadata["dump_every"] == 4 and Path(metadata["dump_output"]) == output.with_suffix(".bp")
-        analyze(output, "--pressure-spheres", "3", "--overwrite", ranks=ranks)
+        analyze(output, "--whole-system", "--pressure-spheres", "3", "--overwrite", ranks=ranks)
         assert metadata["mpi_ranks"] == ranks and metadata["omp_threads_per_rank"] == threads
         assert metadata["seed"] == 13 and metadata["benchmark"] is False
         pressure_path = output.with_name(output.stem + "-pressure.csv")
         pressure_rows = read_csv(pressure_path, ["step", "p0", "p1", "p2"])
         production_rows = [row for row in rows if row["phase"] == "production"]
+        system_rows = read_csv(output.with_name(output.stem + "-whole-system.csv"), SIMULATION_FIELDS[:-1])
+        check_system_rows(system_rows, production_rows)
         assert [int(row["step"]) for row in pressure_rows] == [5, 9, 13, 14]
         assert len(pressure_rows) == len(production_rows)
         for row, pressure in zip(production_rows, pressure_rows, strict=True):
@@ -480,28 +494,31 @@ def main():
     # Round-trip all fields and compare saved impulses to the main CSV. The
     # CSV and trajectory cadences differ, but both end on the same short interval.
     output = args.work_dir / "roundtrip.csv"
+    roundtrip_options = [
+        "--particles",
+        "8",
+        "--gamma",
+        "0.1",
+        "--seed",
+        "13",
+        "--dt",
+        "0.125",
+        "--equil-steps",
+        "5",
+        "--steps",
+        "7",
+        "--threads",
+        "1",
+    ]
     invoke(
         [
-            "--particles",
-            "8",
-            "--gamma",
-            "0.1",
-            "--seed",
-            "13",
-            "--dt",
-            "0.125",
-            "--equil-steps",
-            "5",
-            "--steps",
-            "7",
+            *roundtrip_options,
             "--sample-every",
             "3",
             "--dump-every",
             "2",
             "--dump-equilibration",
             "--dump-async",
-            "--threads",
-            "1",
             "--output",
             str(output),
             "--overwrite",
@@ -530,6 +547,37 @@ def main():
 
     def profile_path(path, suffix):
         return path.with_name(path.stem + "-" + suffix)
+
+    # Sample an independent driver run at the dump cadence, including the short final interval.
+    matched = args.work_dir / "matched-samples.csv"
+    invoke([*roundtrip_options, "--sample-every", "2", "--output", str(matched), "--overwrite"])
+    reference_samples = [
+        row
+        for row in read_csv(matched, SIMULATION_FIELDS)
+        if not (row["phase"] == "equilibration" and row["step"] == "5")
+    ]
+    analyze(output, "--whole-system", "--include-equilibration", "--overwrite", ranks=3)
+    system_rows = read_csv(profile_path(output, "whole-system.csv"), SIMULATION_FIELDS[:-1])
+    check_system_rows(system_rows, reference_samples)
+    # A one-frame selection still uses the preceding dump's impulse. Pick a frame with a wall hit.
+    hit = next(
+        row
+        for row in system_rows
+        if row["phase"] == "production" and float(row["pressure"]) < float(saved[int(row["step"])]["p0"]) - 1e-8
+    )
+    prefix = args.work_dir / "single-dump"
+    analyze(
+        output,
+        "--whole-system",
+        "--first-step",
+        hit["step"],
+        "--last-step",
+        hit["step"],
+        "--output-prefix",
+        str(prefix),
+        "--overwrite",
+    )
+    assert read_csv(profile_path(prefix, "whole-system.csv"), SIMULATION_FIELDS[:-1]) == [hit]
 
     def verify_profiles(path, steps):
         """Reconstruct every JSON value using only its emitted counts and edges."""

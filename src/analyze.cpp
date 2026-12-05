@@ -5,6 +5,7 @@
 #include "output.hpp"
 #include "pressure.hpp"
 #include "radial.hpp"
+#include "sample.hpp"
 #include "trajectory.hpp"
 
 #include <algorithm>
@@ -29,7 +30,7 @@
 
 namespace {
   constexpr auto help = R"(Usage:
-  bocp-analyze RUN.bp [profiles] [--pressure-spheres S] [options]
+  bocp-analyze RUN.bp [--whole-system] [profiles] [--pressure-spheres S] [options]
 
   --fp-dr WIDTH           Neighbors of the ion nearest the center
   --fc-dr WIDTH|pressure  Center density, optionally matched to --pressure-spheres
@@ -39,7 +40,8 @@ namespace {
   --g-mode border|core    Per-bin wall correction (default) or fixed core references
   --g-smax LENGTH         Largest separation (default R in border mode; required for core)
   --g-core-radius LENGTH  Core boundary in core mode (default R)
-  --include-equilibration Include saved equilibration frames in radial profiles
+  --whole-system          Write whole-system observables at dump steps to <prefix>-whole-system.csv
+  --include-equilibration Include saved equilibration frames in whole-system and radial outputs
   --pressure-spheres S    Production pressures for S concentric spheres
   --output-prefix PREFIX  Prefix for generated output paths (default trajectory stem)
   --pressure-output PATH  Pressure CSV (overrides <prefix>-pressure.csv)
@@ -53,12 +55,12 @@ namespace {
 )";
 
   struct Options {
-    std::string input, fp_output, fc_output, g_output, summary_output, pressure_output;
+    std::string input, fp_output, fc_output, g_output, summary_output, pressure_output, system_output;
     std::optional<double> fp_dr, fc_dr, g_dr, smax, core_radius;
     std::size_t fc_bins{}, spheres{};
     bocp::ReferenceMode mode = bocp::ReferenceMode::border;
     std::uint64_t first{}, last = std::numeric_limits<std::uint64_t>::max();
-    bool equilibration{}, overwrite{};
+    bool whole_system{}, equilibration{}, overwrite{};
     [[nodiscard]] bool profiles() const noexcept(true) { return fp_dr || fc_dr || (fc_bins != 0U) || g_dr; }
   };
 
@@ -94,6 +96,10 @@ namespace {
       }
       if (flag == "--include-equilibration") {
         options.equilibration = true;
+        continue;
+      }
+      if (flag == "--whole-system") {
+        options.whole_system = true;
         continue;
       }
       if (++i == argc) { throw std::invalid_argument("Missing value for " + flag); }
@@ -148,9 +154,13 @@ namespace {
     }
     if (options.mode == bocp::ReferenceMode::core && !options.smax) { throw std::invalid_argument("Core mode requires --g-smax"); }
     if (options.mode == bocp::ReferenceMode::border && options.core_radius) { throw std::invalid_argument("--g-core-radius requires --g-mode core"); }
-    if ((options.spheres == 0U) && !options.profiles()) { throw std::invalid_argument("Request a radial profile or --pressure-spheres"); }
+    if ((options.spheres == 0U) && !options.profiles() && !options.whole_system) {
+      throw std::invalid_argument("Request --whole-system, a radial profile or --pressure-spheres");
+    }
     if (options.first > options.last) { throw std::invalid_argument("Reversed global step bounds"); }
-    if (!options.profiles() && options.equilibration) { throw std::invalid_argument("--include-equilibration requires a radial profile"); }
+    if (!options.profiles() && !options.whole_system && options.equilibration) {
+      throw std::invalid_argument("--include-equilibration requires --whole-system or a radial profile");
+    }
     if ((options.spheres == 0U) && !options.pressure_output.empty()) { throw std::invalid_argument("--pressure-output requires --pressure-spheres"); }
     if (prefix.empty()) {
       const auto path = std::filesystem::path(options.input).lexically_normal();
@@ -161,6 +171,7 @@ namespace {
     if (options.fc_dr || options.fc_bins != 0U) { options.fc_output = prefix + "-fc.csv"; }
     if (options.g_dr) { options.g_output = prefix + "-g.csv"; }
     if (options.profiles()) { options.summary_output = prefix + "-analysis.json"; }
+    if (options.whole_system) { options.system_output = prefix + "-whole-system.csv"; }
     if (options.spheres != 0U && options.pressure_output.empty()) { options.pressure_output = prefix + "-pressure.csv"; }
     return options;
   }
@@ -214,7 +225,8 @@ namespace {
 
   void check_output_paths(const Options& options) {
     std::vector<std::string> paths{options.input};
-    for (const auto* path : {&options.fp_output, &options.fc_output, &options.g_output, &options.summary_output, &options.pressure_output}) {
+    for (const auto* path :
+         {&options.fp_output, &options.fc_output, &options.g_output, &options.summary_output, &options.pressure_output, &options.system_output}) {
       if (path->empty()) { continue; }
       for (const auto& existing : paths) { bocp::require_distinct_paths(*path, existing); }
       bocp::Output::check_path(*path, options.overwrite, "choose a different --output-prefix or use --overwrite to replace existing outputs");
@@ -223,7 +235,7 @@ namespace {
   }
 
   struct Outputs {
-    std::optional<bocp::Output> fp, fc, g, summary, pressure;
+    std::optional<bocp::Output> fp, fc, g, summary, pressure, system;
 
     void open(const Options& options, const bocp::ProfileGrids& grids) {
       const auto open_profile = [&](auto& file, const std::string& path, const std::size_t bins, const std::string_view prefix) {
@@ -238,6 +250,10 @@ namespace {
       open_profile(fc, options.fc_output, grids.fc.bins(), "step");
       open_profile(g, options.g_output, grids.g.bins(), "step,quantity");
       if (options.profiles()) { summary.emplace(options.summary_output, options.overwrite); }
+      if (options.whole_system) {
+        system.emplace(options.system_output, options.overwrite);
+        system->write(std::string(bocp::sample_columns) + '\n');
+      }
       if (options.spheres != 0U) {
         pressure.emplace(options.pressure_output, options.overwrite);
         std::ostringstream header;
@@ -265,7 +281,7 @@ namespace {
     }
 
     void close() {
-      for (auto* file : {&fp, &fc, &g, &summary, &pressure}) {
+      for (auto* file : {&fp, &fc, &g, &summary, &pressure, &system}) {
         if (*file) { (*file)->close(); }
       }
     }
@@ -273,8 +289,8 @@ namespace {
 
   // Each batch contains one frame per active rank. The writer receives them
   // in step order and pools the same integers that go into the raw CSVs.
-  template <class T>
-  void to_writer(std::vector<T>& values, const MPI_Datatype type, const int source, const int rank) {    //NOLINT(misc-misplaced-const)
+  template <class Buffer>
+  void to_writer(Buffer& values, const MPI_Datatype type, const int source, const int rank) {    //NOLINT(misc-misplaced-const)
     if (source == 0) { return; }
     const int count = static_cast<int>(values.size());
     if (rank == source) {
@@ -317,8 +333,11 @@ namespace {
     if (rank == 0) { check_output_paths(options); }
     const auto spheres = bocp::make_pressure_spheres(reader.radius(), options.spheres);
     std::vector<double> pressures(spheres.size());
-    bocp::State state((options.spheres != 0U) ? reader.particles() : 0);
-    if (options.spheres == 0U) { state.position = bocp::Vectors(reader.particles()); }
+    const auto samples = options.whole_system ? reader.sample_intervals() : std::vector<bocp::FrameSample>{};
+    bocp::Observables::Values values{};
+    const bool full_state = options.whole_system || options.spheres != 0U;
+    bocp::State state(full_state ? reader.particles() : 0);
+    if (!full_state) { state.position = bocp::Vectors(reader.particles()); }
     if (grids.fp.bins() != 0U) { find_pair_extent(reader, frames, state.position, grids.fp, rank, ranks); }
     bocp::ProfileCounts counts(grids), totals(grids);
     Outputs output;
@@ -326,9 +345,11 @@ namespace {
     for (std::size_t batch = 0; batch < frames.size(); batch += ranks) {
       const int active = static_cast<int>(std::min<std::size_t>(frames.size() - batch, ranks));
       if (rank < active) {
-        const auto frame    = frames[batch + rank];
-        const bool pressure = (options.spheres != 0U) && reader.phases()[frame] == 1;
-        reader.read(frame, state.position, pressure ? &state.velocity : nullptr, pressure ? &state.force : nullptr);
+        const auto frame       = frames[batch + rank];
+        const bool pressure    = (options.spheres != 0U) && reader.phases()[frame] == 1;
+        const bool read_fields = options.whole_system || pressure;
+        reader.read(frame, state.position, read_fields ? &state.velocity : nullptr, read_fields ? &state.force : nullptr);
+        if (options.whole_system) { values = bocp::observe(state, std::nullopt, samples[frame].wall_virial).values(); }
         if (options.profiles()) { counts = bocp::count_profiles(state.position, grids); }
         if (pressure) { pressures = bocp::sphere_pressures(state, spheres); }
       }
@@ -336,6 +357,13 @@ namespace {
         if (rank != 0 && rank != source) { continue; }
         const auto frame = frames[batch + source];
         const auto step  = reader.steps()[frame];
+        if (options.whole_system) {
+          to_writer(values, MPI_DOUBLE, source, rank);
+          if (output.system) {
+            const char* phase = reader.phases()[frame] == 1 ? "production" : "equilibration";
+            output.system->write(bocp::sample_row(phase, step, samples[frame].phase_step, samples[frame].time, values));
+          }
+        }
         collect_counts(counts.fp, totals.fp, output.fp, "", step, source, rank);
         collect_counts(counts.fc, totals.fc, output.fc, "", step, source, rank);
         collect_counts(counts.cab, totals.cab, output.g, "cab", step, source, rank);

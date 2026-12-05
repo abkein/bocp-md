@@ -18,7 +18,7 @@ assert lib.assertMsg (
 ) "BOCP PGO needs GCC and a build machine that can run the training executables";
 stdenv.mkDerivation {
   pname = "bocp";
-  version = "0.2.2";
+  version = "0.2.3";
 
   src = lib.cleanSourceWith {
     src = ./.;

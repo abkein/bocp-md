@@ -27,6 +27,11 @@ namespace bocp {
     std::size_t particles_;
   };
 
+  struct FrameSample {
+    std::uint64_t phase_step;
+    double time, wall_virial;
+  };
+
   class TrajectoryReader {
    public:
     explicit TrajectoryReader(const std::string& path);
@@ -34,6 +39,8 @@ namespace bocp {
     [[nodiscard]] double radius() const noexcept(true) { return radius_; }
     [[nodiscard]] const auto& steps() const noexcept(true) { return steps_; }
     [[nodiscard]] const auto& phases() const noexcept(true) { return phases_; }
+    // Intervals use adjacent dumps in the full trajectory, independently of frame selection.
+    std::vector<FrameSample> sample_intervals();
     void read(const std::size_t frame, Vectors& positions, Vectors* velocities, Vectors* forces);
 
    private:

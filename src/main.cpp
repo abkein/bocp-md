@@ -4,6 +4,7 @@
 #include "force.hpp"
 #include "mpi.hpp"
 #include "output.hpp"
+#include "sample.hpp"
 #include "trajectory.hpp"
 
 #include <array>
@@ -28,7 +29,7 @@ namespace {
   nlohmann::json metadata(const bocp::Config& c, const std::size_t requested_particles, const std::size_t bcc_iterations, const int ranks,
                           const int threads, const std::size_t scratch_bytes) {
     nlohmann::json out = {
-        {"bocp_version", "0.2.2"},
+        {"bocp_version", "0.2.3"},
         {"units", "m=q=r_s=1; energy_per_ion; time=tau_0"},
         {"model", "direct_coulomb+uniform_background; wall=collision_resolved_specular"},
         {"initialization_rng", "mt19937_64; thermostat_rng=philox4x32-10+box_muller"},
@@ -64,21 +65,6 @@ namespace {
         {"dump_output", c.dump_output},
     };
     return out;
-  }
-
-  void sample(Output& output, const bocp::State& state, const double pair_energy, const char* phase, const std::uint64_t step,
-              const std::uint64_t phase_step, const double dt, const double elapsed, const double wall_virial) {
-    const auto o = bocp::observe(state, pair_energy, wall_virial);
-    if constexpr (!bocp::fast_math) {
-      for (double const value : {o.temperature, o.kinetic, o.pair, o.background, o.background_self, o.electrostatic, o.total, o.pressure}) {
-        if (!bocp::finite_or_unchecked(value)) { throw std::runtime_error("Nonfinite observable"); }
-      }
-    }
-    std::ostringstream row;
-    row << std::setprecision(17) << phase << ',' << step << ',' << phase_step << ',' << static_cast<double>(step) * dt << ',' << o.temperature << ','
-        << o.kinetic << ',' << o.pair << ',' << o.background << ',' << o.background_self << ',' << o.electrostatic << ',' << o.total << ','
-        << o.pressure << ',' << elapsed << '\n';
-    output.write(row.str());
   }
 
   int run(const int argc, char** argv, const int rank, const int ranks) {
@@ -162,13 +148,13 @@ namespace {
         }
       }
     } else {
-      if (rank == 0) {
-        output->write("phase,step,phase_step,time,temperature,kinetic_per_ion,"
-                      "pair_per_ion,background_per_ion,background_self_per_ion,electrostatic_per_ion,"
-                      "total_per_ion,pressure,elapsed_seconds\n");
-      }
+      if (rank == 0) { output->write(std::string(bocp::sample_columns) + ",elapsed_seconds\n"); }
       const auto sample_now = [&](const char* phase, const std::uint64_t step, const std::uint64_t phase_step, const double wall_virial) {
-        if (rank == 0) { sample(*output, state, pair_energy, phase, step, phase_step, config.dt, MPI_Wtime() - start, wall_virial); }
+        if (rank == 0) {
+          const double elapsed = MPI_Wtime() - start;
+          const auto values    = bocp::observe(state, pair_energy, wall_virial).values();
+          output->write(bocp::sample_row(phase, step, phase_step, static_cast<double>(step) * config.dt, values, elapsed));
+        }
       };
       bocp::Sum cumulative_impulse;
       std::uint64_t step = 0;
