@@ -39,27 +39,25 @@ namespace bocp {
     return last - shell;
   }
 
-  std::vector<double> sphere_pressures(const State& state, const std::span<const PressureSphere> spheres) {
-    std::vector<double> pressures(spheres.size());
-    if (spheres.empty()) { return pressures; }
+  SpherePressures sphere_pressures(const State& state, const std::span<const PressureSphere> spheres) {
+    SpherePressures result(spheres.size());
+    if (spheres.empty()) { return result; }
 
     struct Member {
       std::size_t ion, sphere;
     };
     std::vector<Member> interior;
-    std::vector<Sum> bins(spheres.size());
-    Sum full;
+    std::vector<Sum> pair_sums(spheres.size()), kinetic(spheres.size()), background(spheres.size());
+    Sum full_virial;
     for (std::size_t i = 0; i < state.position.size(); ++i) {
       const auto p = state.position.get(i), v = state.velocity.get(i);
       const double v2 = dot(v, v);
-      full.add(v2 + dot(p, state.force.get(i)));
+      full_virial.add(dot(p, state.force.get(i)));
       const auto inner = innermost_pressure_sphere(p, spheres);
-      if (inner > 0) {
-        interior.push_back({.ion = i, .sphere = inner});
-        bins[inner].add(v2 - dot(p, p));
-      }
+      kinetic[inner].add(v2);
+      background[inner].add(-dot(p, p));
+      if (inner > 0) { interior.push_back({.ion = i, .sphere = inner}); }
     }
-    pressures[0] = full.value() / (3.0 * spheres[0].volume);
     if (interior.size() > 1) {
       // Bucket from the outer interior shell towards the center. For a < b,
       // the outer ion a then determines the shared sphere for the entire row.
@@ -104,15 +102,24 @@ namespace bocp {
       }
       if (invalid != 0) { throw std::runtime_error("Coincident ions in trajectory"); }
       for (const auto& local : pair_bins) {
-        for (std::size_t s = 1; s < spheres.size(); ++s) { bins[s].add(local[s].value()); }
+        for (std::size_t s = 1; s < spheres.size(); ++s) { pair_sums[s].add(local[s].value()); }
       }
     }
-    Sum enclosed;
-    for (std::size_t s = spheres.size(); s-- > 1;) {
-      enclosed.add(bins[s].value());
-      pressures[s] = enclosed.value() / (3.0 * spheres[s].volume);
+    Sum enclosed_pair, enclosed_kinetic, enclosed_background;
+    for (std::size_t s = spheres.size(); s-- > 0;) {
+      enclosed_kinetic.add(kinetic[s].value());
+      enclosed_background.add(background[s].value());
+      enclosed_pair.add(pair_sums[s].value());
+      result.kinetic[s]        = enclosed_kinetic.value();
+      result.ion_background[s] = enclosed_background.value();
+      // The saved conservative force includes the background force -r.
+      const double virial = s == 0 ? full_virial.value() : enclosed_pair.value() + result.ion_background[s];
+      result.ion_ion[s]   = s == 0 ? virial - result.ion_background[s] : enclosed_pair.value();
+      result.pressure[s]  = (result.kinetic[s] + virial) / (3.0 * spheres[s].volume);
+      for (const double value : {result.kinetic[s], result.ion_ion[s], result.ion_background[s], result.pressure[s]}) {
+        if (!finite_binary64(value)) { throw std::runtime_error("Nonfinite sphere observable"); }
+      }
     }
-    if (!std::ranges::all_of(pressures, finite_binary64)) { throw std::runtime_error("Nonfinite sphere pressure"); }
-    return pressures;
+    return result;
   }
 }    // namespace bocp

@@ -226,8 +226,7 @@ production steps.
 ```sh
 bocp --particles 1000 --gamma 10 --dt 0.01 --equil-steps 1000 --steps 10000 \
     --sample-every 20 --dump-every 100 --output run.csv
-bocp-analyze run.bp --radial-dr 0.05
-mpiexec -n 4 bocp-analyze run.bp --pressure-spheres 3
+mpiexec -n 4 bocp-analyze run.bp --radial-dr 0.05 --pressure-spheres 3
 ```
 
 The dump stride is independent of the scalar sample interval. The trajectory contains production step zero,
@@ -318,24 +317,28 @@ $$
 g_{ab}=\frac{\sum_t C_{ab}(t)}{(b^3-a^3)\sum_t M_{ab}(t)}.
 $$
 
-**Analysis files.** Each enabled profile writes a raw-count CSV. The header uses one-based bin
-numbers. Rows follow global step order, with zeros for empty bins.
+### Analysis output
 
-| File            | Header                    | Rows per selected frame        |
-| --------------- | ------------------------- | ------------------------------ |
-| `<stem>-fp.csv` | `step,1,2,...,n`          | One row of neighbor counts     |
-| `<stem>-fc.csv` | `step,1,2,...,n`          | One row of center-shell counts |
-| `<stem>-g.csv`  | `step,quantity,1,2,...,n` | A `cab` row, then a `mab` row  |
+`<stem>-analysis.bp` is a BP5 dataset with one step per selected trajectory frame, in increasing global step order.
+Every step records `step` (uint64) and `phase` (uint8, 0 for equilibration and 1 for production). The dataset
+attributes include `bocp_analysis_version` and the system `radius`. The requested analyses determine the other fields.
 
-`<stem>-analysis.json` records `frames`, `radius`, and an object for each enabled profile (`f_p`, `f_c`, `g`).
-Each object contains `dr`, `bin_edges`, and normalized `values`. CSV column `k` uses edges at array indices `k-1` and
-`k`. The `g` object also records `mode`, `s_max`, `core_radius` where applicable, and pooled integer `cab` and `mab`
-arrays. A zero denominator gives JSON `null`. These files replace the former combined profile and count CSVs.
+| Analysis                        | BP5 variables                                                                     | Meaning                                                                                     |
+| ------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| Nearest-ion and center profiles | `fp_counts`, `fc_counts`                                                          | Raw uint64 ion counts per radial bin                                                        |
+| Bulk pair distribution          | `g_cab`, `g_mab`                                                                  | Ordered neighbor counts and eligible reference counts per bin, both uint64                  |
+| Sphere pressures                | `sphere_kinetic`, `sphere_ion_ion`, `sphere_ion_background`, `sphere_pressure`    | Three raw virial terms and normalized pressure, one float64 per sphere on production frames |
+| Whole system                    | `phase_step`, `time`, `temperature`, the six `*_per_ion` energies, and `pressure` | Scalar fields matching the whole-system CSV on the same step                                |
 
-By default, `<stem>` is the trajectory path with its extension removed. Reusing a stem with `--overwrite` replaces
-its summary with the profiles and frame window from the current invocation. Use `--output-prefix PATH` to keep a
-separate set of CSVs and JSON. The parent directory must exist. These commands produce `run-analysis.json` for the
-density and `bulk-analysis.json` for the pair distribution.
+`<stem>-analysis.json` records `frames`, `radius`, and an object for each enabled radial profile (`f_p`, `f_c`, `g`).
+Each object contains `dr`, `bin_edges`, and normalized `values`. Array element `i` uses edges `i` and `i+1`. The `g`
+object also records `mode`, `s_max`, `core_radius` where applicable, and pooled integer `cab` and `mab` arrays. A zero
+denominator gives JSON `null`. With `--whole-system`, the same invocation also writes `<stem>-whole-system.csv`.
+
+By default, the stem is the trajectory path with its extension removed. `--output-prefix PATH` sets the stem for all
+outputs. `--analysis-output PATH` overrides just the BP5 path. The parent directory must exist. Reusing the same stem
+with `--overwrite` replaces its dataset and JSON with the current selection. These commands produce `run-analysis.json`
+for the density and `bulk-analysis.json` for the pair distribution.
 
 ```bash
 bocp-analyze run.bp --fc-bins 50
@@ -348,9 +351,11 @@ bocp-analyze run.bp --g-dr 0.05 --g-smax 3 --output-prefix bulk
 
 Pass `--pressure-spheres S` to `bocp-analyze` to calculate $S>0$ concentric pressures at saved production steps.
 The radii are $r_i/R=(S-i)/S$ for $i=0,\ldots,S-1$, using the actual particle count after initialization.
-The default output is `<stem>-pressure.csv`. An explicit `--pressure-output PATH` overrides the generated path.
-For three spheres the header is `step,p0,p1,p2`. To reproduce the former online sampling schedule, specify
-`--dump-every` equal to the old `--sample-every` and run the analyzer on the resulting trajectory.
+In the BP5 arrays, index zero is the outer sphere and the last index is the innermost sphere.
+The three unnormalized terms are $\sum_{i\in S_k} v_i^2$ (twice the enclosed kinetic energy),
+$\sum_{i<j;\,i,j\in S_k} 1/r_{ij}$, and $-\sum_{i\in S_k} r_i^2$, respectively.
+Their sum divided by $3V_k$ gives `sphere_pressure`. At the outer sphere the analyzer recovers the ion–ion sum
+from the saved conservative force virial by subtracting the signed background term.
 
 For each sphere, the instantaneous ionic pressure in units of $\epsilon/r_s^3$ is
 

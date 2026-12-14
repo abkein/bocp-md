@@ -148,7 +148,7 @@ namespace {
         }
       }
     } else {
-      if (rank == 0) { output->write(std::string(bocp::sample_columns) + ",elapsed_seconds\n"); }
+      if (rank == 0) { output->write(bocp::sample_columns() + ",elapsed_seconds\n"); }
       const auto sample_now = [&](const char* phase, const std::uint64_t step, const std::uint64_t phase_step, const double wall_virial) {
         if (rank == 0) {
           const double elapsed = MPI_Wtime() - start;

@@ -4,6 +4,8 @@
 
 #include <adios2/common/ADIOSTypes.h>
 #include <adios2/cxx/ADIOS.h>
+#include <adios2/cxx/Engine.h>
+#include <adios2/cxx/IO.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -13,6 +15,8 @@
 #include <iomanip>
 #include <iostream>
 #include <mpi.h>
+#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -33,11 +37,53 @@ namespace {
     bocp::State state(8);
     const std::array<double, 8> x{0.5, -0.5, -2, 1.5, -1.5, 1, -1, 2};
     for (std::size_t i = 0; i < x.size(); ++i) { state.position.set(i, {.x = x[i]}); }
+    for (std::size_t i = 0; i < x.size(); ++i) { state.velocity.set(i, {.y = static_cast<double>(i)}); }
+    bocp::ForceCalculator forces(8, MPI_COMM_SELF, 1);
+    forces.evaluate(state, false);
     bocp::TrajectoryWriter writer(path, 8, 2, 0.1, true);
     writer.write(state, 0, 0, true, 0, 0);
     state.position.set(7, {});
+    forces.evaluate(state, false);
     writer.write(state, 1, 1, true, 0.1, 0);
     writer.close();
+  }
+
+  template <class T>
+  nlohmann::json read_field(adios2::IO& io, adios2::Engine& reader, const std::string& name) {
+    auto field = io.InquireVariable<T>(name);
+    if (field.ShapeID() == adios2::ShapeID::GlobalValue) {
+      T value{};
+      reader.Get(field, value, adios2::Mode::Sync);
+      return value;
+    }
+    check(field.Shape().size() == 1, "Expected a one-dimensional analysis array");
+    std::vector<T> values;
+    reader.Get(field, values, adios2::Mode::Sync);
+    return values;
+  }
+
+  void read_analysis(const std::string& path) {
+    adios2::ADIOS adios;
+    auto io     = adios.DeclareIO("analysis-readback");
+    auto reader = io.Open(path, adios2::Mode::Read);
+    while (reader.BeginStep() == adios2::StepStatus::OK) {
+      nlohmann::json row;
+      for (const auto& [name, info] : io.AvailableVariables()) {
+        const auto& type = info.at("Type");
+        if (type == "double") {
+          row[name] = read_field<double>(io, reader, name);
+        } else if (type == "uint64_t") {
+          row[name] = read_field<std::uint64_t>(io, reader, name);
+        } else if (type == "uint8_t") {
+          row[name] = read_field<std::uint8_t>(io, reader, name);
+        } else {
+          throw std::runtime_error("Unexpected analysis field type " + type);
+        }
+      }
+      reader.EndStep();
+      std::cout << row.dump() << '\n';
+    }
+    reader.Close();
   }
 
   // Read the driver output independently of its reader, including all three
@@ -115,6 +161,8 @@ int main(int argc, char** argv) {
     check(argc == 3, "Expected fixture or verify and a trajectory path");
     if (std::string_view(argv[1]) == "fixture") {
       write_fixture(argv[2]);
+    } else if (std::string_view(argv[1]) == "analysis") {
+      read_analysis(argv[2]);
     } else {
       verify_run(argv[2]);
     }

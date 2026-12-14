@@ -76,8 +76,15 @@ def main():
     def analyze(output, *options, ranks=1, success=True):
         return invoke([str(output.with_suffix(".bp")), *options], ranks, success, binary=args.analyzer)
 
-    def pressure_csv(output):
-        return output.with_name(output.stem + "-pressure.csv")
+    def profile_path(path, suffix):
+        return path.with_name(path.stem + "-" + suffix)
+
+    def bp_frames(dataset):
+        result = invoke(["analysis", str(dataset)], binary=args.trajectory_check)
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    def analysis_frames(output):
+        return bp_frames(profile_path(output, "analysis.bp"))
 
     def check_system_rows(offline, driver):
         for actual, expected in zip(offline, driver, strict=True):
@@ -119,32 +126,33 @@ def main():
         analyze(output, "--whole-system", "--pressure-spheres", "3", "--overwrite", ranks=ranks)
         assert metadata["mpi_ranks"] == ranks and metadata["omp_threads_per_rank"] == threads
         assert metadata["seed"] == 13 and metadata["benchmark"] is False
-        pressure_path = output.with_name(output.stem + "-pressure.csv")
-        pressure_rows = read_csv(pressure_path, ["step", "p0", "p1", "p2"])
+        pressure_rows = analysis_frames(output)
+        assert not profile_path(output, "pressure.csv").exists()
         production_rows = [row for row in rows if row["phase"] == "production"]
         system_rows = read_csv(output.with_name(output.stem + "-whole-system.csv"), SIMULATION_FIELDS[:-1])
         check_system_rows(system_rows, production_rows)
         assert [int(row["step"]) for row in pressure_rows] == [5, 9, 13, 14]
         assert len(pressure_rows) == len(production_rows)
-        for row, pressure in zip(production_rows, pressure_rows, strict=True):
-            assert row["step"] == pressure["step"]
+        for row, pressure, csv_sample in zip(production_rows, pressure_rows, system_rows, strict=True):
+            assert int(row["step"]) == pressure["step"]
+            assert pressure["phase"] == 1
+            for key in SIMULATION_FIELDS[1:-1]:
+                assert float(csv_sample[key]) == pressure[key]
             energy_pressure = (
                 2 * float(row["kinetic_per_ion"])
                 + float(row["pair_per_ion"])
                 - 2 * float(row["background_per_ion"])
                 - 5 * float(row["background_self_per_ion"])
             ) / (4 * math.pi)
-            assert math.isclose(float(pressure["p0"]), energy_pressure, rel_tol=3e-11, abs_tol=3e-11)
+            assert math.isclose(pressure["sphere_pressure"][0], energy_pressure, rel_tol=3e-11, abs_tol=3e-11)
             assert float(row["pressure"]) <= energy_pressure + 3e-11
             if int(row["phase_step"]) == 0:
                 assert math.isclose(float(row["pressure"]), energy_pressure, rel_tol=3e-11, abs_tol=3e-11)
-            assert all(math.isfinite(float(value)) for value in pressure.values())
+            assert all(math.isfinite(v) for v in pressure["sphere_pressure"])
         if pressure_reference is not None:
             for expected, row in zip(pressure_reference, pressure_rows, strict=True):
-                for column in row:
-                    assert math.isclose(float(row[column]), float(expected[column]), rel_tol=3e-11, abs_tol=3e-11), (
-                        column
-                    )
+                for p, q in zip(row["sphere_pressure"], expected["sphere_pressure"], strict=True):
+                    assert math.isclose(p, q, rel_tol=3e-11, abs_tol=3e-11)
         pressure_reference = pressure_rows
         assert [(row["phase"], int(row["phase_step"])) for row in rows] == [
             ("equilibration", 0),
@@ -380,7 +388,7 @@ def main():
                 assert actual != 1000 and metadata["bcc_iterations"] > 1
             rows = read_csv(output, SIMULATION_FIELDS)
             analyze(output, "--pressure-spheres", "1", "--overwrite", ranks=ranks)
-            pressure_rows = read_csv(pressure_csv(output), ["step", "p0"])
+            pressure_rows = analysis_frames(output)
             production_rows = [row for row in rows if row["phase"] == "production"]
             assert [int(row["step"]) for row in pressure_rows] == [2, 3, 4, 5]
             assert len(pressure_rows) == len(production_rows)
@@ -391,7 +399,7 @@ def main():
                     - 2 * float(row["background_per_ion"])
                     - 5 * float(row["background_self_per_ion"])
                 ) / (4 * math.pi)
-                assert math.isclose(float(pressure["p0"]), energy_pressure, rel_tol=3e-11, abs_tol=3e-11)
+                assert math.isclose(pressure["sphere_pressure"][0], energy_pressure, rel_tol=3e-11, abs_tol=3e-11)
             for row in rows:
                 assert math.isclose(float(row["background_self_per_ion"]), 0.6 * actual ** (2 / 3), rel_tol=1e-14)
             if reference is not None:
@@ -433,7 +441,7 @@ def main():
     assert len(rows) == 2 and all(row["phase"] == "production" for row in rows)
     assert read_metadata(output)["seed"] == 2**64 - 1
     analyze(output, "--pressure-spheres", "1", "--overwrite", ranks=3)
-    pressure_rows = read_csv(pressure_csv(output), ["step", "p0"])
+    pressure_rows = analysis_frames(output)
     assert [int(row["step"]) for row in pressure_rows] == [0, 200]
     assert abs(float(rows[-1]["total_per_ion"]) - float(rows[0]["total_per_ion"])) < 1e-6
 
@@ -545,9 +553,6 @@ def main():
         previous = step
     assert wall_checks >= 1
 
-    def profile_path(path, suffix):
-        return path.with_name(path.stem + "-" + suffix)
-
     # Sample an independent driver run at the dump cadence, including the short final interval.
     matched = args.work_dir / "matched-samples.csv"
     invoke([*roundtrip_options, "--sample-every", "2", "--output", str(matched), "--overwrite"])
@@ -584,6 +589,8 @@ def main():
         summary = json.loads(profile_path(path, "analysis.json").read_text())
         assert summary["frames"] == len(steps) and summary["radius"] == 2
         assert "pressure_radii_over_R" not in summary
+        frames = analysis_frames(path)
+        assert [row["step"] for row in frames] == steps
         rows_by_profile = {}
         for profile in ("f_p", "f_c", "g"):
             if profile not in summary:
@@ -591,21 +598,18 @@ def main():
             data = summary[profile]
             edges = data["bin_edges"]
             assert edges[0] == 0 and all(a < b for a, b in pairwise(edges))
-            bins = [str(i) for i in range(1, len(edges))]
-            fields = ["step", "quantity", *bins] if profile == "g" else ["step", *bins]
-            rows = read_csv(profile_path(path, profile.replace("_", "") + ".csv"), fields)
-            assert [int(r["step"]) for r in rows] == ([t for t in steps for _ in range(2)] if profile == "g" else steps)
-            counts = [[int(r[i]) for i in bins] for r in rows]
-            assert all(x >= 0 for row in counts for x in row)
+            bins = len(edges) - 1
+            names = {"f_p": ["fp_counts"], "f_c": ["fc_counts"], "g": ["g_cab", "g_mab"]}[profile]
+            counts = [row[name] for row in frames for name in names]
+            assert all(len(r) == bins and all(type(x) is int and x >= 0 for x in r) for r in counts)
             if profile == "g":
-                assert [r["quantity"] for r in rows] == ["cab", "mab"] * len(steps)
                 numerators = list(map(sum, zip(*counts[::2], strict=True)))
                 samples = list(map(sum, zip(*counts[1::2], strict=True)))
                 assert data["cab"] == numerators and data["mab"] == samples
             else:
                 assert all(sum(row) == (7 if profile == "f_p" else 8) for row in counts)
                 numerators = list(map(sum, zip(*counts, strict=True)))
-                samples = [len(steps)] * len(bins)
+                samples = [len(steps)] * bins
             volumes = [b**3 - a**3 for a, b in pairwise(edges)]
             for value, n, m, volume in zip(data["values"], numerators, samples, volumes, strict=True):
                 if m == 0:
@@ -632,7 +636,7 @@ def main():
         ranks=3,
     )
     verify_profiles(output, [2, 4, 5, 7])
-    assert [int(row["step"]) for row in read_csv(pressure_csv(output), ["step", "p0", "p1"])] == [5, 7]
+    assert [row["step"] for row in analysis_frames(output) if "sphere_pressure" in row] == [5, 7]
 
     fixture = args.work_dir / "radial-fixture.bp"
     invoke(["fixture", str(fixture)], binary=args.trajectory_check)
@@ -661,43 +665,66 @@ def main():
         assert counts["g"] == [[0, 6, 4, 0], [6, 4, 2, 0], [0, 10, 6, 2], [7, 5, 3, 1]]
         assert summary["g"]["mode"] == "border" and summary["g"]["s_max"] == 2
         assert summary["f_c"]["dr"] == summary["f_p"]["dr"] == summary["g"]["dr"] == 0.5
-        raw = [profile_path(fixture, name).read_bytes() for name in ("fp.csv", "fc.csv", "g.csv", "analysis.json")]
+        frames = analysis_frames(fixture)
+        for frame in frames:
+            x = [0.5, -0.5, -2, 1.5, -1.5, 1, -1, 2 if frame["step"] == 0 else 0]
+            for k, radius in enumerate((2, 1.5, 1, 0.5)):
+                inside = [i for i in range(len(x)) if abs(x[i]) <= radius]
+                kinetic = sum(i**2 for i in inside)
+                ion_ion = sum(1 / abs(x[i] - x[j]) for i in inside for j in inside if j > i)
+                background = -sum(x[i] ** 2 for i in inside)
+                assert frame["sphere_kinetic"][k] == kinetic
+                assert math.isclose(frame["sphere_ion_ion"][k], ion_ion, abs_tol=1e-12)
+                assert frame["sphere_ion_background"][k] == background
+                assert math.isclose(
+                    frame["sphere_pressure"][k], (kinetic + ion_ion + background) / (4 * math.pi * radius**3)
+                )
         if previous is not None:
-            assert raw == previous
-        previous = raw
+            assert frames == previous
+        previous = frames
+        assert all(not profile_path(fixture, name).exists() for name in ("fp.csv", "fc.csv", "g.csv", "pressure.csv"))
 
     aligned_density = summary["f_c"]
-    old_pressure = pressure_csv(fixture).read_bytes()
     analyze(fixture, "--fc-bins", "4", "--overwrite")
     density, _ = verify_profiles(fixture, [0, 1])
     assert set(density) == {"radius", "frames", "f_c"} and density["f_c"] == aligned_density
-    assert pressure_csv(fixture).read_bytes() == old_pressure
+    saved_density = analysis_frames(fixture)
+    assert all(set(row) == {"step", "phase", "fc_counts"} for row in saved_density)
 
     # A later analysis can use its own frame window and output files.
-    saved_density = {
-        profile_path(fixture, name): profile_path(fixture, name).read_bytes() for name in ("fc.csv", "analysis.json")
-    }
     separate = args.work_dir / "independent-profiles"
     separate.mkdir(exist_ok=True)
     prefix = separate / "run.bulk"
-    # The output prefix is literal, including the dot. The helpers take a BP path.
     bulk = separate / "run.bulk.bp"
-    for suffix in ("g.csv", "analysis.json", "pressure.csv"):
-        profile_path(bulk, suffix).unlink(missing_ok=True)
-    analyze(fixture, "--g-dr", "0.5", "--first-step", "1", "--output-prefix", str(prefix), "--pressure-spheres", "2")
+    analyze(
+        fixture,
+        "--g-dr",
+        "0.5",
+        "--first-step",
+        "1",
+        "--output-prefix",
+        str(prefix),
+        "--pressure-spheres",
+        "2",
+        "--overwrite",
+    )
     bulk_summary, _ = verify_profiles(bulk, [1])
-    assert set(bulk_summary) == {"radius", "frames", "g"}
-    assert [int(r["step"]) for r in read_csv(pressure_csv(bulk), ["step", "p0", "p1"])] == [1]
-    assert all(path.read_bytes() == content for path, content in saved_density.items())
-    assert pressure_csv(fixture).read_bytes() == old_pressure
+    assert set(bulk_summary) == {"radius", "frames", "g"} and "sphere_pressure" in analysis_frames(bulk)[0]
+    assert analysis_frames(fixture) == saved_density
     failure = analyze(fixture, "--g-dr", "0.5", "--output-prefix", str(prefix), success=False)
     assert "--output-prefix" in failure.stderr and "--overwrite" in failure.stderr
-    custom_pressure = separate / "custom.csv"
-    custom_pressure.unlink(missing_ok=True)
+    custom = separate / "custom.bp"
     analyze(
-        fixture, "--pressure-spheres", "1", "--output-prefix", str(prefix), "--pressure-output", str(custom_pressure)
+        fixture,
+        "--pressure-spheres",
+        "1",
+        "--output-prefix",
+        str(prefix),
+        "--analysis-output",
+        str(custom),
+        "--overwrite",
     )
-    assert len(read_csv(custom_pressure, ["step", "p0"])) == 2
+    assert len(bp_frames(custom)) == 2
     failure = analyze(fixture, "--fp-dr", "1", "--output-prefix", str(fixture / "inside"), "--overwrite", success=False)
     assert "must be different files" in failure.stderr
 
@@ -763,31 +790,19 @@ def main():
         ["--fc-dr", "0.5", "--g-smax", "1"],
     ]:
         analyze(fixture, *options, success=False)
-    for old in ("--radial-counts", "--radial-output"):
+    for old in ("--radial-counts", "--radial-output", "--pressure-output"):
         failure = analyze(fixture, "--radial-dr", "1", old, "old.csv", success=False)
         assert "was replaced" in failure.stderr
 
-    alias = profile_path(fixture, "g.csv")
+    alias = profile_path(fixture, "analysis.json")
     alias.unlink()
     alias.hardlink_to(fixture / "md.idx")
     before = alias.read_bytes()
     failure = analyze(fixture, "--g-dr", "0.5", "--overwrite", success=False)
     assert "must be different files" in failure.stderr and alias.read_bytes() == before
     alias.unlink()
-    fp_path = profile_path(fixture, "fp.csv")
-    before = fp_path.read_bytes()
-    failure = analyze(
-        fixture,
-        "--fp-dr",
-        "0.5",
-        "--pressure-spheres",
-        "2",
-        "--pressure-output",
-        str(fp_path),
-        "--overwrite",
-        success=False,
-    )
-    assert "must be different files" in failure.stderr and fp_path.read_bytes() == before
+    failure = analyze(fixture, "--whole-system", "--analysis-output", str(fixture), "--overwrite", success=False)
+    assert "must be different files" in failure.stderr and (fixture / "md.idx").read_bytes() == before
 
     output = args.work_dir / "benchmark.csv"
     invoke(

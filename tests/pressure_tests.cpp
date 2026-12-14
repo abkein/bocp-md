@@ -59,7 +59,7 @@ namespace {
       const double energy = force.evaluate(state, true);
       for (const std::size_t count : {1U, 2U, 3U, 7U}) {
         const auto spheres = bocp::make_pressure_spheres(radius, count);
-        const auto p       = bocp::sphere_pressures(state, spheres);
+        const auto p       = bocp::sphere_pressures(state, spheres).pressure;
         for (std::size_t s = 0; s < count; ++s) {
           const double fraction = static_cast<double>(count - s) / static_cast<double>(count);
           close(spheres[s].radius_fraction, fraction, "Sphere radius sequence");
@@ -85,7 +85,7 @@ namespace {
     const auto spheres = bocp::make_pressure_spheres(2.0, 32);
     bocp::ForceCalculator force(8, MPI_COMM_WORLD, 2);
     force.evaluate(state, true);
-    const auto p = bocp::sphere_pressures(state, spheres);
+    const auto p = bocp::sphere_pressures(state, spheres).pressure;
     for (std::size_t s = 0; s < p.size(); ++s) {
       close(p[s], reference_pressure(state, 2.0 * static_cast<double>(32 - s) / 32.0), "Boundary or empty-sphere pressure");
     }
@@ -94,7 +94,7 @@ namespace {
     state.position.set(2, {.y = -1.8});
     state.velocity.set(2, {.x = 1000});
     force.evaluate(state, true);
-    const auto changed = bocp::sphere_pressures(state, spheres);
+    const auto changed = bocp::sphere_pressures(state, spheres).pressure;
     for (std::size_t s = 16; s < p.size(); ++s) { close(changed[s], p[s], "Exterior ion leaked into inner-sphere pressure"); }
     require(changed[0] != p[0], "Exterior-ion test must change the whole-system pressure");
     state.position.set(1, state.position.get(0));
