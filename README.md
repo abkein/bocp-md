@@ -3,7 +3,9 @@
 C++23 molecular dynamics for ions in a reflecting sphere with a uniform neutralizing background, based on the BOCP model
 in [bocp.tex](bocp.tex). MPI distributes exact Coulomb pair evaluations across nodes; OpenMP distributes them across
 threads. The `bocp` driver writes scalar diagnostics and optional BP5 trajectories. The `bocp-analyze` utility
-computes whole-system observables, radial distributions and concentric-sphere pressures from saved frames.
+computes whole-system observables, radial distributions and concentric-sphere pressures from saved frames and writes
+one HDF5 file. The two programs live in `src/driver/` and `src/analyzer/`. They share state, observables, schema
+types, validation helpers and MPI startup in `src/common/`.
 
 ## Physical model
 
@@ -108,9 +110,11 @@ cmake --build "${build_dir}" --parallel 4
 ctest --test-dir "${build_dir}" --output-on-failure
 ```
 
-On a cluster, load CMake, a C++23 compiler, MPI, OpenMP, nlohmann/json and ADIOS2 with BP5 C++ support. Python 3.10+
-is needed for the tests. Select the MPI compiler wrapper with `-DCMAKE_CXX_COMPILER=mpicxx` if needed. Run both the
-training and the installed executables with their matching MPI installation. The core requests `MPI_THREAD_FUNNELED`.
+For a direct build, load CMake, a C++23 compiler, MPI, OpenMP, nlohmann/json,
+[argparse 3.2](https://github.com/p-ranav/argparse), ADIOS2 with BP5 C++ support and HDF5 with the `hdf5` pkg-config
+module. Use a compatible HDF5 library for ADIOS2 and the analyzer. Only rank zero writes HDF5. The tests use Python
+3.10+ and h5py. Select the MPI compiler wrapper with `-DCMAKE_CXX_COMPILER=mpicxx` if needed. Run both the training and
+the installed executables with their matching MPI installation. The core requests `MPI_THREAD_FUNNELED`.
 
 Release builds enable interprocedural optimization (IPO/LTO) when the toolchain supports it. By default both Nix
 variants use the toolchain's target architecture, strict floating point and checked force-kernel MPI calls. On x86 with
@@ -125,12 +129,12 @@ measured 0.229 s per force evaluation with the wider IPO build and 0.161 s with 
 | `BOCP_FAST`            | `fastMath`      | OFF / false     | Enable `-ffast-math` and skip intermediate finiteness checks |
 
 Fast math permits reassociation, which affects compensated sums. The run JSON records the compiler's effective
-`fast_math` setting and reports `check_mpi_hot` as true.
+`fast_math` setting.
 
 Tests cover independent force and energy references, finite-difference gradients, internal-force cancellation, harmonic
 and Coulomb integration, wall geometry and time reversal, Langevin statistics, initialization statistics, invalid
 inputs, output protection, and agreement across one to three ranks and one to three threads. Runs include partial tiles
-and ranks with no assigned pairs. Test CSV and JSON files are retained under the build directory's `test-runs/`.
+and ranks with no assigned pairs. Test artifacts are retained under the build directory's `test-runs/`.
 `uniform_initialization` checks minimum separation, MAXTRY failure, and 300,000-ion placement. `bcc_convergence`
 checks 26 combinations of count and displacement, including 300,000 ions, against an independent lattice-site count.
 It also verifies unchanged spacing, containment, the displaced central ion, and one-iteration stability of the result.
@@ -153,26 +157,97 @@ immediate NVE dynamics. The default friction is `0.09`; `--friction 0` disables 
 OpenMP runtime's thread count. Particle count, coupling, timestep, equilibration length, and production length are
 required for simulations. `bocp --help` lists all options.
 
-The output directory must already exist. Existing output is preserved unless `--overwrite` is explicitly supplied.
-Each output file or dataset is reserved individually. Use separate output paths for concurrent jobs.
-Errors terminate the MPI job; partial output may remain. The executable does not resume interrupted work.
+The output directory must already exist. Existing outputs require `--overwrite` except for fresh input JSON as described
+below. Each output file or dataset is reserved individually. Use separate output paths for concurrent jobs. Errors
+terminate the MPI job; partial output may remain. The executable does not resume interrupted work.
 
 To initialize a shifted BCC sphere, add `--init bcc --bcc-dx 0.125 --bcc-dy 0.25 --bcc-dz 0.375`.
 The reported actual particle count may differ from `--particles`; minimum-distance and MAXTRY options apply only to
 uniform initialization.
 
-## Output
+## Driver parameters and output
 
-Each run writes metadata to a separate JSON file beside the main CSV, replacing its extension with `.json` (for example,
-`--output runs/example.csv` produces `runs/example.json`; an extensionless `runs/example` also produces
-`runs/example.json`). This applies to simulations and benchmarks. The JSON records units, run parameters, seed, thread
-layout, memory requirements, initialization, and trajectory settings (`dump_every`, `dump_output`, `dump_async`, and
-`dump_equilibration`).
+The driver writes a CSV and a JSON run record. Enable trajectory dumps to save the state for offline analysis.
 
-Metadata is written after initialization, before the first force evaluation. On successful completion, the JSON is
-updated with the total `elapsed_seconds`, including trajectory close. All output paths must identify different files;
-`--overwrite` applies to the JSON, main CSV, and trajectory. Existing output paths are checked before any file is
-opened.
+### Running from JSON
+
+The driver reads `bocp.json` in the working directory if present. Use `--metadata PATH` to select a different,
+required input file. Explicit CLI options take priority over JSON, then built-in defaults apply. Rank zero reads
+the file and distributes the settings. Paths are relative to the working directory.
+
+Save this example as `bocp.json` in a fresh directory and run `bocp`.
+
+```json
+{
+  "id": "fluid-01",
+  "particles": 512,
+  "gamma_target": 10,
+  "dt": 0.001,
+  "equil_steps": 1000,
+  "production_steps": 2000,
+  "sample_every": 100,
+  "dump_every": 100,
+  "seed": 1
+}
+```
+
+This creates `bocp.csv` and `bocp.bp` and completes `bocp.json` in place. The metadata path always follows
+the CSV path, replacing its extension with `.json`. For example, `--output runs/example.csv` produces
+`runs/example.json`. A separate input file remains unchanged. To reuse a completed record for another simulation,
+choose a new ID and new output paths, including the saved `dump_output` when dumping is enabled.
+
+```sh
+bocp --metadata bocp.json --id fluid-02 --gamma 12 --output second.csv --dump-output second.bp
+```
+
+A fresh file can omit `driver_run` or set it to `false`. After validation and output checks, the driver sets
+`driver_run` to `true` before initialization. Further updates to this same record require `--overwrite`, even
+after an interrupted run. Older records with `bocp_version` also receive this protection. The driver uses atomic
+replacement for in-place updates. Only the CLI can authorize overwriting files.
+
+Use JSON numbers for physical quantities, integers for counts and seeds, and Booleans for switches. Unknown
+keys are rejected. The following input keys also appear in the completed metadata.
+
+| Keys                                                                 | Meaning                                                                                                                                  |
+| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `particles`, `gamma_target`, `dt`, `equil_steps`, `production_steps` | Required simulation inputs corresponding to `--particles`, `--gamma`, `--dt`, `--equil-steps` and `--steps`                              |
+| `id`                                                                 | Nonempty string, overridden by `--id`. Defaults to the decimal Unix time in seconds at program entry. Concurrent starts can share an ID. |
+| `initialization`                                                     | `--init`, either `uniform` (default) or `bcc`                                                                                            |
+| `min_distance`, `max_tries`                                          | Minimum separation and placement attempts per ion for uniform initialization                                                             |
+| `bcc_dx`, `bcc_dy`, `bcc_dz`                                         | BCC offsets in cell units                                                                                                                |
+| `seed`, `friction`, `sample_every`                                   | Unsigned 64-bit random seed, Langevin friction and CSV sampling stride                                                                   |
+| `omp_threads_per_rank`                                               | `--threads`, defaults to the OpenMP runtime setting                                                                                      |
+| `output`, `dump_output`                                              | CSV path (default `bocp.csv`) and BP5 directory (default CSV stem with `.bp`)                                                            |
+| `dump_every`, `dump_equilibration`, `dump_async`                     | Positive dump stride, include equilibration and enable asynchronous writing. Omit the stride to disable dumps.                           |
+| `benchmark`, `benchmark_repeats`                                     | Force-only mode and timed evaluations. Only `particles` is required for benchmarks.                                                      |
+
+### Run metadata and BP5 attributes
+
+The JSON contains the effective settings and the fields below. A completed BP5 trajectory carries these as scalar
+attributes, except for `elapsed_seconds`, which becomes known after close. BP5 uses UTF-8 strings, uint8 flags
+(0 or 1), uint64 counts and seed, uint32 schema versions and float64 real quantities. JSON uses native Booleans.
+The driver regenerates derived fields on each run.
+
+| Fields                                                               | Meaning                                                                                                                                                                   |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `trajectory_schema`, `bocp_version`                                  | Trajectory interface version (initially 1) and independent software version                                                                                               |
+| `driver_run`, `start`                                                | Run marker and UTC program start in ISO 8601 format with microseconds                                                                                                     |
+| `equilibration_start`, `production_start`, `production_end`          | Monotonic seconds since program start. End marks completion of the last integration step. Zero equilibration gives identical start offsets. Benchmarks omit these fields. |
+| `requested_particles`, `particles`, `radius`                         | Requested count, actual count after initialization and wall radius. On replay `requested_particles` supplies the input count.                                             |
+| `bcc_lattice_spacing`, `bcc_iterations`                              | Conventional cell spacing and number of spherical cuts (zero for uniform initialization)                                                                                  |
+| `units`, `model`, `initialization_rng`, `system_pressure_definition` | Reduced units, interaction and wall model, random generators and pressure convention                                                                                      |
+| `fast_math`, `mpi_ranks`, `force_tile_size`                          | Compiler math mode, rank count and force tile side in ions                                                                                                                |
+| `scratch_bytes_per_rank`, `particle_state_bytes_per_rank`            | Force workspace and particle storage in bytes per rank                                                                                                                    |
+| `elapsed_seconds`                                                    | Successful run time from initialization through output closure, in the final JSON only                                                                                    |
+
+When dumps are disabled, the record contains `dump_every = 0` and an empty `dump_output`. Phase attributes become
+available as the run progresses. The final BP5 frame carries `production_end`. The analyzer accepts legacy
+`bocp_trajectory_version = 1` trajectories with their original subset of attributes.
+
+### Driver CSV
+
+Benchmark CSV columns are `evaluation` (one-based), `seconds` (maximum across ranks), `distinct_pairs`
+($N(N-1)/2$) and `pairs_per_second` (aggregate rate). The untimed warmup has no row.
 
 CSV files contain only a column header and data rows, without `#` comments or a footer. The main simulation CSV columns
 are:
@@ -208,7 +283,7 @@ P(t) = p_0(t) - \frac{R}{3V\,\Delta t}\sum_{\mathrm{hits}} 2 v_n^{\mathrm{in}},
 p_0(t)=\frac{2K(t)+\sum_{i<j}1/r_{ij}(t)-\sum_i |\mathbf r_i(t)|^2}{3V}.
 $$
 
-Here $p_0(t)$ is the same instantaneous internal virial as the outer sphere's `p0`. Each reflection transfers
+Here $p_0(t)$ equals the outer entry of `/spheres/pressure`. Each reflection transfers
 outward normal momentum $2v_n^{\mathrm{in}}$ to the wall in the simulation's unit-mass convention. The impulse
 on the ion points inward, giving the negative sign. The sum includes all reflections since the previous sample
 in the same phase, and $\Delta t$ is the actual simulated duration of that interval. At phase step zero the wall
@@ -238,8 +313,8 @@ For dense dumps, `--dump-async` overlaps BP5 writes with the next integration st
 default. In the Fisher every-step test, asynchronous writes reduced the 95th-percentile step from 1.406 to 1.192 s.
 Full launch times through close were similar. Use the final JSON elapsed time when comparing the two modes.
 
-Schema version 1 records `bocp_trajectory_version`, `units`, the actual `particles` count, `radius`, and `dt` as
-attributes. Each frame has global `step`, `phase_step`, `phase` (0 for equilibration and 1 for production), and `time`.
+Each frame has uint64 `step` (global) and `phase_step` (within phase), uint8 `phase` (0 for equilibration,
+1 for production), and float64 `time` (global step times `dt`) and `cumulative_wall_impulse`.
 The `position`, `velocity`, and conservative `force` arrays are float64 with shape `[3, particles]`, in x, y, z
 component order with stable ion indices. Frames capture the completed integration step, including the final kick and
 any thermostat update. Each frame costs about 72 bytes per ion before metadata. `cumulative_wall_impulse` measures
@@ -256,10 +331,9 @@ and radial profiles. MPI ranks process different frames and write results in inc
 bocp-analyze run.bp --whole-system
 ```
 
-`run-whole-system.csv` contains one row per selected frame with the driver's phase, step, phase step, simulation time,
-temperature, six per-ion energies and whole-system pressure. The driver alone records its runtime column
-`elapsed_seconds`. Use `--output-prefix PATH` to choose another output stem. You can combine `--whole-system` with
-radial profiles and `--pressure-spheres` in the same invocation.
+The `/whole_system` group in `run-analysis.h5` stores the phase step, simulation time, temperature,
+six per-ion energies and whole-system pressure. Global steps and phases are at the file root. You can combine
+`--whole-system` with radial profiles and `--pressure-spheres` in the same invocation.
 
 All physical quantities come from the BP5 trajectory. The saved velocity gives the instantaneous
 $T=\sum_i |\mathbf v_i|^2/(3N)$. Define $W=\sum_i\mathbf r_i\cdot\mathbf F_i$ using the saved conservative forces.
@@ -317,70 +391,96 @@ $$
 g_{ab}=\frac{\sum_t C_{ab}(t)}{(b^3-a^3)\sum_t M_{ab}(t)}.
 $$
 
-### Analysis output
+### HDF5 analysis output
 
-`<stem>-analysis.bp` is a BP5 dataset with one step per selected trajectory frame, in increasing global step order.
-Every step records `step` (uint64) and `phase` (uint8, 0 for equilibration and 1 for production). The dataset
-attributes include `bocp_analysis_version` and the system `radius`. The requested analyses determine the other fields.
+Each invocation writes one HDF5 file, `<stem>-analysis.h5`. The default stem is the input trajectory path without
+its extension. `--output-prefix PATH` changes the stem and `--analysis-output PATH` sets the exact filename.
+The parent directory must exist. `--overwrite` replaces the file with the current selection. The analyzer reads
+only the BP5 trajectory. Earlier analyzer BP5, JSON and CSV files are left untouched.
 
-| Analysis                        | BP5 variables                                                                     | Meaning                                                                                     |
-| ------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| Nearest-ion and center profiles | `fp_counts`, `fc_counts`                                                          | Raw uint64 ion counts per radial bin                                                        |
-| Bulk pair distribution          | `g_cab`, `g_mab`                                                                  | Ordered neighbor counts and eligible reference counts per bin, both uint64                  |
-| Sphere pressures                | `sphere_kinetic`, `sphere_ion_ion`, `sphere_ion_background`, `sphere_pressure`    | Three raw virial terms and normalized pressure, one float64 per sphere on production frames |
-| Whole system                    | `phase_step`, `time`, `temperature`, the six `*_per_ion` energies, and `pressure` | Scalar fields matching the whole-system CSV on the same step                                |
+The root attributes include `analysis_schema` (uint32, initially 1), the trajectory attributes, `frames`
+(number of selected frames), `first_step` and `last_step` (inclusive requested uint64 bounds, default 0 and
+$2^{64}-1$), and `include_equilibration` (uint8). The analysis and trajectory schemas evolve independently.
+Legacy inputs retain `bocp_trajectory_version` and receive the corresponding `trajectory_schema`.
 
-`<stem>-analysis.json` records `frames`, `radius`, and an object for each enabled radial profile (`f_p`, `f_c`, `g`).
-Each object contains `dr`, `bin_edges`, and normalized `values`. Array element `i` uses edges `i` and `i+1`. The `g`
-object also records `mode`, `s_max`, `core_radius` where applicable, and pooled integer `cab` and `mab` arrays. A zero
-denominator gives JSON `null`. With `--whole-system`, the same invocation also writes `<stem>-whole-system.csv`.
+Let $F$ be the selected frame count, $S$ the number of spheres and $B$ the bin count of the particular profile.
+Rows follow increasing global step order. Only requested groups appear.
 
-By default, the stem is the trajectory path with its extension removed. `--output-prefix PATH` sets the stem for all
-outputs. `--analysis-output PATH` overrides just the BP5 path. The parent directory must exist. Reusing the same stem
-with `--overwrite` replaces its dataset and JSON with the current selection. These commands produce `run-analysis.json`
-for the density and `bulk-analysis.json` for the pair distribution.
+| Dataset                                                                                       | Shape   | Type and contents                                                                   |
+| --------------------------------------------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------- |
+| `/step`, `/phase`                                                                             | `[F]`   | uint64 global steps and uint8 phase codes as in BP5                                 |
+| `/whole_system/phase_step`, `/whole_system/time`                                              | `[F]`   | uint64 phase steps and float64 simulation times                                     |
+| `/whole_system/temperature`, `/whole_system/pressure`, six `/whole_system/*_per_ion` datasets | `[F]`   | float64 quantities with the driver CSV names and definitions, sampled at dump steps |
+| `/spheres/radii`                                                                              | `[S]`   | float64 radii from the wall inward                                                  |
+| `/spheres/kinetic`, `/spheres/ion_background`                                                 | `[F,S]` | float64 twice the enclosed kinetic energy and signed background virial              |
+| `/spheres/ion_ion`, `/spheres/ion_ion_restricted`                                             | `[F,S]` | float64 enclosed and restricted ion–ion virials                                     |
+| `/spheres/pressure`, `/spheres/pressure_restricted`                                           | `[F,S]` | float64 pressure estimates defined below                                            |
+| `/f_p/counts`, `/f_c/counts`                                                                  | `[F,B]` | uint64 shell counts                                                                 |
+| `/g/cab`, `/g/mab`                                                                            | `[F,B]` | uint64 ordered neighbor and eligible reference counts                               |
+| `/g/cab_total`, `/g/mab_total`                                                                | `[B]`   | uint64 sums of the corresponding counts over frames                                 |
+| `bin_edges` in each of `/f_p`, `/f_c`, `/g`                                                   | `[B+1]` | float64 shell edges in increasing order                                             |
+| `values` in each profile group                                                                | `[B]`   | float64 normalized estimates over all selected frames                               |
 
-```bash
-bocp-analyze run.bp --fc-bins 50
-bocp-analyze run.bp --g-dr 0.05 --g-smax 3 --output-prefix bulk
+Each profile stores its nominal width as the float64 attribute `dr`. The `/g` group also records `mode`,
+`s_max` and, for core mode, `core_radius`. Bins with no eligible references have NaN in `/g/values`.
+Sphere observables are production-only. Equilibration rows contain NaN for these fields, preserving alignment
+with `/step`. A production sphere containing no ions has zero for all six observables.
+
+For example, compare both pressure estimates and read the matched density profile.
+
+```sh
+bocp-analyze bocp.bp --whole-system --pressure-spheres 50 --fc-dr pressure --output-prefix comparison
+```
+
+```python
+import h5py
+
+with h5py.File("comparison-analysis.h5") as data:
+    assert data.attrs["analysis_schema"] == 1
+    production = data["phase"][:] == 1
+    radii = data["spheres/radii"][:]
+    enclosed = data["spheres/pressure"][production]
+    restricted = data["spheres/pressure_restricted"][production]
+    density = data["f_c/values"][:]
+    print(radii, (restricted - enclosed).mean(axis=0))
 ```
 
 [border-correction]: https://book.spatstat.org/sample-chapters/chapter07.pdf#page=17
 
 ### Pressure in concentric spheres
 
-Pass `--pressure-spheres S` to `bocp-analyze` to calculate $S>0$ concentric pressures at saved production steps.
-The radii are $r_i/R=(S-i)/S$ for $i=0,\ldots,S-1$, using the actual particle count after initialization.
-In the BP5 arrays, index zero is the outer sphere and the last index is the innermost sphere.
-The three unnormalized terms are $\sum_{i\in S_k} v_i^2$ (twice the enclosed kinetic energy),
-$\sum_{i<j;\,i,j\in S_k} 1/r_{ij}$, and $-\sum_{i\in S_k} r_i^2$, respectively.
-Their sum divided by $3V_k$ gives `sphere_pressure`. At the outer sphere the analyzer recovers the ion–ion sum
-from the saved conservative force virial by subtracting the signed background term.
+Pass `--pressure-spheres S` to compute both estimates. Sphere $k$ has radius $r_k=R(S-k)/S$ for
+$k=0,\ldots,S-1$, volume $V_k=4\pi r_k^3/3$ and membership $I_k=\{i:|\mathbf r_i|\le r_k\}$.
+Index zero includes every confined ion. The matched density bins run in the opposite direction.
 
-For each sphere, the instantaneous ionic pressure in units of $\epsilon/r_s^3$ is
+Both estimates use the same local terms, `kinetic` $A_k=\sum_{i\in I_k}|\mathbf v_i|^2$ and
+`ion_background` $B_k=-\sum_{i\in I_k}|\mathbf r_i|^2$. Velocities are sampled after the final Verlet kick
+without subtracting center-of-mass velocity. The two ion–ion terms are
 
 $$
-p_k = \frac{\displaystyle\sum_{i\in S_k}|\mathbf v_i|^2
-            +\displaystyle\sum_{i<j;\,i,j\in S_k}\frac{1}{r_{ij}}
-            -\displaystyle\sum_{i\in S_k}|\mathbf r_i|^2}{3V_k},
-\qquad V_k=\frac{4\pi r_k^3}{3}.
+\begin{aligned}
+C_k^{\rm enclosed} &= \sum_{\substack{i<j\\i,j\in I_k}}\frac{1}{r_{ij}},\\
+C_k^{\rm restricted} &= \sum_{i\in I_k}\mathbf r_i\cdot\sum_{j\ne i}\mathbf F_{ij}
+= \sum_{i\in I_k}\mathbf r_i\cdot\mathbf F_i - B_k .
+\end{aligned}
 $$
 
-Here $S_k$ is the set of ions in sphere $k$. Sphere boundaries are inclusive; the outer sphere
-contains all confined ions. Both members of a pair must belong to the sphere. Exterior ions contribute neither pair
-terms nor kinetic terms, and an empty sphere has zero pressure. Production velocities are sampled after the final Verlet
-kick; no center-of-mass velocity is subtracted.
+The saved conservative force $\mathbf F_i$ includes the background force $-\mathbf r_i$. The restricted
+sum includes the force exerted by exterior ions on interior ions. Moving an exterior ion changes only the
+restricted estimate for a fixed interior state. For an enclosed pair, antisymmetry of its two forces gives
+a combined contribution $1/r_{ij}$ to both sums. The two estimates therefore agree at the wall.
 
-The pair/background term follows `sphere_virial()` in `/home/kein/repos/ocp-framework/src/ocp-framework.cpp`.
-As requested here, its global-temperature ideal term is replaced by the local velocity-squared sum.
-Equivalently, the potential term is the virial of forces computed from the selected ions plus the background force
-$-\mathbf r_i$. Summing the existing total forces over selected ions would incorrectly include exterior pairs.
+The pressure datasets give, in units of $\epsilon/r_s^3$,
 
-For the outer sphere the analyzer uses the equivalent full virial $\sum_i \mathbf r_i\cdot\mathbf F_i$ from the
-saved conservative forces. For the inner spheres it evaluates each eligible pair once and adds its energy to the
-smallest sphere containing both ions. The analyzer groups coordinates by shell, ordered from the wall inward. All
-later ions in a row form pairs in the same bin, so the loop sums contiguous coordinates in SIMD blocks of 128 pairs.
-Compensated sums combine the blocks. Summing from smaller to larger spheres then gives every enclosed virial.
+$$
+p_k^{(a)}=\frac{A_k+C_k^{(a)}+B_k}{3V_k},
+\qquad a\in\{\mathrm{enclosed},\mathrm{restricted}\}.
+$$
+
+Neither estimator includes the wall impulse in `/whole_system/pressure`. The analyzer accumulates saved force
+moments by shell in one pass. For the enclosed interior terms it groups ions from the wall inward, evaluates
+each eligible pair once and adds its energy to the smallest sphere containing both ions. Compensated sums
+combine SIMD blocks of 128 pairs. Summing from smaller to larger spheres then gives every cumulative term.
 
 ## Four-node benchmarks
 

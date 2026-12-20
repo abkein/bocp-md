@@ -32,20 +32,17 @@ namespace {
 
   // Distances are exact multiples of 1/2. Frame zero ties two references and
   // has a neighbor beyond R. In frame one a different ion reaches the origin.
-  void write_fixture(const std::string& path) {
+  void write_fixture(const std::string& path, const std::string_view mode) {
     bocp::State state(8);
     const std::array<double, 8> x{0.5, -0.5, -2, 1.5, -1.5, 1, -1, 2};
     for (std::size_t i = 0; i < x.size(); ++i) { state.position.set(i, {.x = x[i]}); }
     for (std::size_t i = 0; i < x.size(); ++i) { state.velocity.set(i, {.y = static_cast<double>(i)}); }
     bocp::ForceCalculator forces(8, MPI_COMM_SELF, 1);
     forces.evaluate(state, false);
-    bocp::TrajectoryWriter writer(path,
-                                  {{"bocp_trajectory_version", std::uint32_t{1}},
-                                   {"units", "m=q=r_s=1; time=tau_0"},
-                                   {"particles", std::uint64_t{8}},
-                                   {"radius", 2.0},
-                                   {"dt", 0.1}},
-                                  true);
+    bocp::Attributes attributes{{"units", "m=q=r_s=1; time=tau_0"}, {"particles", std::uint64_t{8}}, {"radius", 2.0}, {"dt", 0.1}};
+    if (mode != "unsupported") { attributes.emplace("bocp_trajectory_version", std::uint32_t{1}); }
+    if (mode != "fixture") { attributes.emplace("trajectory_schema", std::uint32_t{2}); }
+    bocp::TrajectoryWriter writer(path, attributes, true);
     writer.write(state, 0, 0, true, 0, 0);
     state.position.set(7, {});
     forces.evaluate(state, false);
@@ -135,10 +132,10 @@ int main(int argc, char** argv) {
   MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
   try {
     check(argc == 3, "Expected fixture or verify and a trajectory path");
-    if (std::string_view(argv[1]) == "fixture") {
-      write_fixture(argv[2]);
-    } else {
+    if (std::string_view(argv[1]) == "verify") {
       verify_run(argv[2]);
+    } else {
+      write_fixture(argv[2], argv[1]);
     }
     MPI_Finalize();
     return 0;

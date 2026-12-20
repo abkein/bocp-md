@@ -66,6 +66,7 @@ def main():
     parser.add_argument("--numproc-flag", required=True)
     parser.add_argument("--work-dir", type=Path, required=True)
     args = parser.parse_args()
+    args.work_dir = args.work_dir / "cli"
     args.work_dir.mkdir(parents=True, exist_ok=True)
 
     def invoke(options, ranks=1, success=True, binary=args.binary):
@@ -697,6 +698,13 @@ def main():
     with h5py.File(profile_path(output, "analysis.h5")) as f:
         assert (f.attrs["first_step"], f.attrs["last_step"], f.attrs["include_equilibration"]) == (2, 7, 1)
 
+    for mode in ("unsupported", "conflict"):
+        invalid_bp = args.work_dir / (mode + ".bp")
+        invoke([mode, str(invalid_bp)], binary=args.trajectory_check)
+        failure = analyze(invalid_bp, "--fc-bins", "2", "--overwrite", success=False)
+        assert "Unsupported BOCP trajectory schema" in failure.stderr
+        assert not profile_path(invalid_bp, "analysis.h5").exists()
+
     fixture = args.work_dir / "radial-fixture.bp"
     invoke(["fixture", str(fixture)], binary=args.trajectory_check)
     previous = None
@@ -840,6 +848,7 @@ def main():
 
     for options in [
         ["--fp-dr", "0.5"],  # existing outputs
+        ["--fp-dr", "0.5", "--fp-dr", "0.1", "--overwrite"],
         ["--radial-dr", "0.5", "--first-step", "999", "--overwrite"],
         ["--fc-dr", "pressure"],
         ["--fc-dr", "1", "--fc-bins", "2"],
@@ -880,6 +889,8 @@ def main():
     rows = read_csv(output, BENCHMARK_FIELDS)
     assert len(rows) == 2
     metadata = read_metadata(output)
+    assert all(key not in metadata for key in ("equilibration_start", "production_start", "production_end"))
+    assert metadata["benchmark_repeats"] == 2
     assert metadata["benchmark"] is True and metadata["particles"] == 257
     assert metadata["dump_every"] == 0 and not metadata["dump_output"]
     for row in rows:

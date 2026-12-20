@@ -84,6 +84,19 @@ def main():
     run("--overwrite", "--min-distance", "0")
     assert json.loads(metadata.read_text())["elapsed_seconds"] > 0
 
+    # A previous cut's actual count must not become the next requested count.
+    metadata.write_text(
+        json.dumps(dict(base, particles=1000, initialization="bcc", bcc_dx=0.125, bcc_dy=0.25, bcc_dz=0.375))
+    )
+    csv.unlink()
+    run()
+    bcc = json.loads(metadata.read_text())
+    assert bcc["requested_particles"] == 1000 and bcc["particles"] != 1000
+    run("--overwrite")
+    repeated = json.loads(metadata.read_text())
+    for name in ("particles", "requested_particles", "bcc_iterations", "bcc_dx", "bcc_dy", "bcc_dz", "id"):
+        assert repeated[name] == bcc[name]
+
 
 if __name__ == "__main__":
     main()
