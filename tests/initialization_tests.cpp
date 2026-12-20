@@ -1,5 +1,6 @@
-#include "../src/build_options.hpp"
-#include "../src/core.hpp"
+#include "build_options.hpp"
+#include "core.hpp"
+#include "dynamics.hpp"
 
 #include <cmath>
 #include <cstddef>

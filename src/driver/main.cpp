@@ -1,11 +1,12 @@
 #include "build_options.hpp"
 #include "config.hpp"
 #include "core.hpp"
+#include "dynamics.hpp"
 #include "force.hpp"
 #include "mpi.hpp"
 #include "output.hpp"
 #include "sample.hpp"
-#include "trajectory.hpp"
+#include "trajectory_writer.hpp"
 
 #include <array>
 #include <cmath>
@@ -214,19 +215,5 @@ namespace {
 }    // namespace
 
 int main(int argc, char** argv) {
-  int provided = 0;
-  if (MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided) != MPI_SUCCESS) { return 1; }
-  int rank = 0, ranks = 1;
-  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-  MPI_Comm_size(MPI_COMM_WORLD, &ranks);
-  MPI_Comm_set_errhandler(MPI_COMM_WORLD, MPI_ERRORS_RETURN);
-  try {
-    if (provided < MPI_THREAD_FUNNELED) { throw std::runtime_error("MPI_THREAD_FUNNELED is required"); }
-    const int result = run(argc, argv, rank, ranks);
-    return MPI_Finalize() == MPI_SUCCESS ? result : 1;
-  } catch (const std::exception& error) {
-    std::cerr << "bocp rank " << rank << ": " << error.what() << '\n';
-    MPI_Abort(MPI_COMM_WORLD, 1);
-    return 1;
-  }
+  return bocp::mpi_main(argc, argv, "bocp", run);
 }

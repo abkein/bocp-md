@@ -1,5 +1,6 @@
-#include "../src/core.hpp"
-#include "../src/random.hpp"
+#include "core.hpp"
+#include "dynamics.hpp"
+#include "random.hpp"
 
 #include <algorithm>
 #include <array>

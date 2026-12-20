@@ -3,7 +3,7 @@
 #include "core.hpp"
 #include "pressure.hpp"
 #include "radial.hpp"
-#include "trajectory.hpp"
+#include "trajectory_reader.hpp"
 
 #include <adios2/cxx/ADIOS.h>
 #include <adios2/cxx/Engine.h>

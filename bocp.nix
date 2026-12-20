@@ -31,6 +31,9 @@ stdenv.mkDerivation {
         type == "directory"
         && builtins.elem name [
           "src"
+          "driver"
+          "common"
+          "analyzer"
           "cmake"
           "include"
           "bocp"

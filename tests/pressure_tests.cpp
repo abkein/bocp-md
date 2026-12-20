@@ -1,6 +1,7 @@
-#include "../src/core.hpp"
-#include "../src/force.hpp"
-#include "../src/pressure.hpp"
+#include "core.hpp"
+#include "dynamics.hpp"
+#include "force.hpp"
+#include "pressure.hpp"
 
 #include <algorithm>
 #include <array>

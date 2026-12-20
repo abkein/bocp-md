@@ -1,6 +1,7 @@
-#include "../src/core.hpp"
-#include "../src/force.hpp"
-#include "../src/mpi.hpp"
+#include "core.hpp"
+#include "dynamics.hpp"
+#include "force.hpp"
+#include "mpi.hpp"
 
 #include <algorithm>
 #include <cmath>

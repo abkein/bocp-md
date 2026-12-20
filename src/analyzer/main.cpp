@@ -7,7 +7,7 @@
 #include "pressure.hpp"
 #include "radial.hpp"
 #include "sample.hpp"
-#include "trajectory.hpp"
+#include "trajectory_reader.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -367,22 +367,12 @@ namespace {
 }    // namespace
 
 int main(int argc, char** argv) {
-  int provided = 0;
-  if (MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided) != MPI_SUCCESS) { return 1; }
-  int rank = 0, ranks = 1;
-  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-  MPI_Comm_size(MPI_COMM_WORLD, &ranks);
-  try {
-    if (provided < MPI_THREAD_FUNNELED) { throw std::runtime_error("MPI_THREAD_FUNNELED is required"); }
+  return bocp::mpi_main(argc, argv, "bocp-analyze", [](const int argc, char** argv, const int rank, const int ranks) {
     if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
       if (rank == 0) { std::cout << help; }
     } else {
       analyze(parse_options(argc, argv), rank, ranks);
     }
-    return MPI_Finalize() == MPI_SUCCESS ? 0 : 1;
-  } catch (const std::exception& error) {
-    std::cerr << "bocp-analyze rank " << rank << ": " << error.what() << '\n';
-    MPI_Abort(MPI_COMM_WORLD, 1);
-    return 1;
-  }
+    return 0;
+  });
 }

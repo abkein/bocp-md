@@ -1,6 +1,7 @@
-#include "../src/core.hpp"
-#include "../src/pressure.hpp"
-#include "../src/radial.hpp"
+#include "core.hpp"
+#include "dynamics.hpp"
+#include "pressure.hpp"
+#include "radial.hpp"
 
 #include <cmath>
 #include <cstddef>

@@ -1,9 +1,10 @@
 #include "analysis_writer.hpp"
 #include "core.hpp"
+#include "output.hpp"
 #include "pressure.hpp"
 #include "radial.hpp"
 #include "sample.hpp"
-#include "trajectory.hpp"
+#include "trajectory_reader.hpp"
 
 #include <adios2/common/ADIOSTypes.h>
 #include <cstddef>

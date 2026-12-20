@@ -53,4 +53,11 @@ namespace bocp {
     std::string path;
   };
 
+  inline void check_trajectory_output(const std::string& path, const bool overwrite) {
+    namespace fs = std::filesystem;
+    Output::check_path(path, overwrite);
+    if ((fs::exists(path) || fs::is_symlink(path)) && !fs::is_regular_file(fs::path(path) / "md.idx")) {
+      throw std::invalid_argument("Expected an existing BP dataset to overwrite at " + path);
+    }
+  }
 }    // namespace bocp

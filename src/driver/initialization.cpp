@@ -1,5 +1,6 @@
 #include "build_options.hpp"
 #include "core.hpp"
+#include "dynamics.hpp"
 #include "neighbor_cells.hpp"
 
 #include <algorithm>

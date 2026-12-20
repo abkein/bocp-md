@@ -1,6 +1,7 @@
-#include "../src/core.hpp"
-#include "../src/force.hpp"
-#include "../src/trajectory.hpp"
+#include "core.hpp"
+#include "dynamics.hpp"
+#include "force.hpp"
+#include "trajectory_writer.hpp"
 
 #include <adios2/common/ADIOSTypes.h>
 #include <adios2/cxx/ADIOS.h>

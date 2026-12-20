@@ -10,23 +10,6 @@
 #include <vector>
 
 namespace bocp {
-  void check_trajectory_output(const std::string& path, const bool overwrite);
-
-  class TrajectoryWriter {
-   public:
-    TrajectoryWriter(const std::string& path, const std::size_t particles, const double radius, const double dt, const bool overwrite,
-                     const bool async = false);
-    void write(const State& state, const std::uint64_t step, const std::uint64_t phase_step, const bool production, const double time,
-               const double cumulative_impulse);
-    void close();
-
-   private:
-    adios2::ADIOS adios_;
-    adios2::IO io_;
-    adios2::Engine engine_;
-    std::size_t particles_;
-  };
-
   struct FrameSample {
     std::uint64_t phase_step;
     double time, wall_virial;
