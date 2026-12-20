@@ -24,7 +24,7 @@ namespace {
     require(std::abs(actual - expected) <= 3e-11 * std::max(1.0, std::abs(expected)), message);
   }
 
-  double reference_pressure(const bocp::State& state, const double radius) {
+  double reference_pressure(const bocp::State& state, const double radius, const bool restricted = false) {
     std::vector<std::size_t> inside;
     for (std::size_t i = 0; i < state.position.size(); ++i) {
       if (bocp::dot(state.position.get(i), state.position.get(i)) <= radius * radius) { inside.push_back(i); }
@@ -34,7 +34,8 @@ namespace {
     for (const auto i : inside) {
       const auto p = state.position.get(i), v = state.velocity.get(i);
       long double fx = -p.x, fy = -p.y, fz = -p.z;
-      for (const auto j : inside) {
+      for (std::size_t j = 0; j < state.position.size(); ++j) {
+        if (!restricted && bocp::dot(state.position.get(j), state.position.get(j)) > radius * radius) { continue; }
         if (i == j) { continue; }
         const auto q         = state.position.get(j);
         const long double dx = p.x - q.x, dy = p.y - q.y, dz = p.z - q.z;
@@ -60,10 +61,16 @@ namespace {
       const double energy = force.evaluate(state, true);
       for (const std::size_t count : {1U, 2U, 3U, 7U}) {
         const auto spheres = bocp::make_pressure_spheres(radius, count);
-        const auto p       = bocp::sphere_pressures(state, spheres).pressure;
+        const auto results = bocp::sphere_pressures(state, spheres);
+        const auto& p      = results.pressure;
+        close(p[0], results.pressure_restricted[0], "Outer pressures differ");
+        close(results.ion_ion[0], results.ion_ion_restricted[0], "Outer pair virials differ");
         for (std::size_t s = 0; s < count; ++s) {
           const double fraction = static_cast<double>(count - s) / static_cast<double>(count);
           close(spheres[s].radius_fraction, fraction, "Sphere radius sequence");
+          close(results.pressure_restricted[s], reference_pressure(state, radius * fraction, true), "Restricted force virial");
+          close(results.ion_ion_restricted[s] + results.ion_background[s] + results.kinetic[s],
+                3 * spheres[s].volume * results.pressure_restricted[s], "Restricted virial parts");
           close(p[s], reference_pressure(state, radius * fraction), "Sphere energy pressure differs from force virial");
         }
         const auto o = bocp::observe(state, energy);
@@ -86,8 +93,10 @@ namespace {
     const auto spheres = bocp::make_pressure_spheres(2.0, 32);
     bocp::ForceCalculator force(8, MPI_COMM_WORLD, 2);
     force.evaluate(state, true);
-    const auto p = bocp::sphere_pressures(state, spheres).pressure;
+    const auto before = bocp::sphere_pressures(state, spheres);
+    const auto& p     = before.pressure;
     for (std::size_t s = 0; s < p.size(); ++s) {
+      close(before.pressure_restricted[s], reference_pressure(state, 2.0 * static_cast<double>(32 - s) / 32.0, true), "Restricted boundary pressure");
       close(p[s], reference_pressure(state, 2.0 * static_cast<double>(32 - s) / 32.0), "Boundary or empty-sphere pressure");
     }
     require(p.back() == 0, "An empty sphere must have zero local pressure");
@@ -95,7 +104,10 @@ namespace {
     state.position.set(2, {.y = -1.8});
     state.velocity.set(2, {.x = 1000});
     force.evaluate(state, true);
-    const auto changed = bocp::sphere_pressures(state, spheres).pressure;
+    const auto after    = bocp::sphere_pressures(state, spheres);
+    const auto& changed = after.pressure;
+    require(before.ion_ion_restricted[16] != after.ion_ion_restricted[16], "Exterior force missing in restricted virial");
+    require(before.pressure_restricted.back() == 0, "Empty restricted sphere");
     for (std::size_t s = 16; s < p.size(); ++s) { close(changed[s], p[s], "Exterior ion leaked into inner-sphere pressure"); }
     require(changed[0] != p[0], "Exterior-ion test must change the whole-system pressure");
     state.position.set(1, state.position.get(0));

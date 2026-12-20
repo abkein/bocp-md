@@ -48,12 +48,12 @@ namespace bocp {
     };
     std::vector<Member> interior;
     std::vector<Sum> pair_sums(spheres.size()), kinetic(spheres.size()), background(spheres.size());
-    Sum full_virial;
+    std::vector<Sum> force_moment(spheres.size());
     for (std::size_t i = 0; i < state.position.size(); ++i) {
       const auto p = state.position.get(i), v = state.velocity.get(i);
-      const double v2 = dot(v, v);
-      full_virial.add(dot(p, state.force.get(i)));
+      const double v2  = dot(v, v);
       const auto inner = innermost_pressure_sphere(p, spheres);
+      force_moment[inner].add(dot(p, state.force.get(i)));
       kinetic[inner].add(v2);
       background[inner].add(-dot(p, p));
       if (inner > 0) { interior.push_back({.ion = i, .sphere = inner}); }
@@ -105,7 +105,7 @@ namespace bocp {
         for (std::size_t s = 1; s < spheres.size(); ++s) { pair_sums[s].add(local[s].value()); }
       }
     }
-    Sum enclosed_pair, enclosed_kinetic, enclosed_background;
+    Sum enclosed_pair, enclosed_kinetic, enclosed_background, restricted;
     for (std::size_t s = spheres.size(); s-- > 0;) {
       enclosed_kinetic.add(kinetic[s].value());
       enclosed_background.add(background[s].value());
@@ -113,11 +113,14 @@ namespace bocp {
       result.kinetic[s]        = enclosed_kinetic.value();
       result.ion_background[s] = enclosed_background.value();
       // The saved conservative force includes the background force -r.
-      const double virial = s == 0 ? full_virial.value() : enclosed_pair.value() + result.ion_background[s];
-      result.ion_ion[s]   = s == 0 ? virial - result.ion_background[s] : enclosed_pair.value();
-      result.pressure[s]  = (result.kinetic[s] + virial) / (3.0 * spheres[s].volume);
-      for (const double value : {result.kinetic[s], result.ion_ion[s], result.ion_background[s], result.pressure[s]}) {
-        if (!finite_binary64(value)) { throw std::runtime_error("Nonfinite sphere observable"); }
+      restricted.add(force_moment[s].value());
+      result.ion_ion_restricted[s]  = restricted.value() - result.ion_background[s];
+      result.pressure_restricted[s] = (result.kinetic[s] + restricted.value()) / (3.0 * spheres[s].volume);
+      const double virial           = s == 0 ? restricted.value() : enclosed_pair.value() + result.ion_background[s];
+      result.ion_ion[s]             = s == 0 ? virial - result.ion_background[s] : enclosed_pair.value();
+      result.pressure[s]            = (result.kinetic[s] + virial) / (3.0 * spheres[s].volume);
+      for (const auto& [name, field] : sphere_fields) {
+        if (!finite_binary64((result.*field)[s])) { throw std::runtime_error("Nonfinite sphere observable"); }
       }
     }
     return result;

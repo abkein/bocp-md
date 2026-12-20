@@ -28,8 +28,8 @@ namespace bocp {
     define_counts("g_cab", grids.g.bins());
     define_counts("g_mab", grids.g.bins());
     if (spheres != 0) {
-      for (const auto* name : {"sphere_pressure", "sphere_kinetic", "sphere_ion_ion", "sphere_ion_background"}) {
-        io_.DefineVariable<double>(name, {spheres}, {0}, {spheres}, adios2::ConstantDims);
+      for (const auto& [name, field] : sphere_fields) {
+        io_.DefineVariable<double>(std::string("sphere_") + name, {spheres}, {0}, {spheres}, adios2::ConstantDims);
       }
     }
     if (whole_system) {
@@ -53,10 +53,7 @@ namespace bocp {
       engine_.Put("g_mab", counts.mab.data());
     }
     if (phase == 1 && !spheres.pressure.empty()) {
-      engine_.Put("sphere_pressure", spheres.pressure.data());
-      engine_.Put("sphere_kinetic", spheres.kinetic.data());
-      engine_.Put("sphere_ion_ion", spheres.ion_ion.data());
-      engine_.Put("sphere_ion_background", spheres.ion_background.data());
+      for (const auto& [name, field] : sphere_fields) { engine_.Put(std::string("sphere_") + name, (spheres.*field).data()); }
     }
     if (sample != nullptr) {
       engine_.Put("phase_step", sample->phase_step);

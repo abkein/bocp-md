@@ -337,9 +337,7 @@ namespace {
         collect_counts(counts.cab, totals.cab, source, rank);
         collect_counts(counts.mab, totals.mab, source, rank);
         if (!spheres.empty() && reader.phases()[frame] == 1) {
-          for (auto* field : {&pressures.pressure, &pressures.kinetic, &pressures.ion_ion, &pressures.ion_background}) {
-            to_writer(*field, MPI_DOUBLE, source, rank);
-          }
+          for (const auto& [name, field] : bocp::sphere_fields) { to_writer(pressures.*field, MPI_DOUBLE, source, rank); }
         }
         if (output.dataset) {
           output.dataset->write(step, reader.phases()[frame], counts, pressures, options.whole_system ? &samples[frame] : nullptr, values);
