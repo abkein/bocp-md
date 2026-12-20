@@ -10,6 +10,7 @@
 #include "trajectory_reader.hpp"
 
 #include <algorithm>
+#include <argparse/argparse.hpp>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -21,38 +22,12 @@
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace {
-  constexpr auto help = R"(Usage:
-  bocp-analyze RUN.bp [--whole-system] [profiles] [--pressure-spheres S] [options]
-
-  --fp-dr WIDTH           Neighbors of the ion nearest the center
-  --fc-dr WIDTH|pressure  Center density, optionally matched to --pressure-spheres
-  --fc-bins S             Use S equally spaced density shells up to the wall
-  --radial-dr WIDTH       Set both f_p and f_c widths; explicit settings override
-  --g-dr WIDTH            Bulk pair distribution with the specified shell width
-  --g-mode border|core    Per-bin wall correction (default) or fixed core references
-  --g-smax LENGTH         Largest separation (default R in border mode; required for core)
-  --g-core-radius LENGTH  Core boundary in core mode (default R)
-  --whole-system          Write whole-system observables at dump steps to <prefix>-whole-system.csv
-  --include-equilibration Include saved equilibration frames in whole-system and radial outputs
-  --pressure-spheres S    Production pressures for S concentric spheres
-  --output-prefix PREFIX  Prefix for generated output paths (default trajectory stem)
-  --analysis-output PATH  BP5 dataset (default <prefix>-analysis.bp)
-  --first-step STEP       Inclusive lower bound on the global simulation step
-  --last-step STEP        Inclusive upper bound on the global simulation step
-  --overwrite             Permit replacement of existing analysis outputs
-
-  Each selected frame writes one analysis BP5 step.
-  <prefix>-analysis.json records radial bin edges and normalized means.
-  Lengths are in ion-sphere radii.
-)";
-
   struct Options {
     std::string input, analysis_output, summary_output, system_output;
     std::optional<double> fp_dr, fc_dr, g_dr, smax, core_radius;
@@ -75,71 +50,83 @@ namespace {
     return n;
   }
 
-  Options parse_options(const int argc, char** argv) {
-    if (argc < 2) { throw std::invalid_argument(help); }
+  std::optional<Options> parse_options(const int argc, char** argv, const int rank) {
     Options options;
-    options.input = argv[1];
-    std::set<std::string> seen;
+    argparse::ArgumentParser parser("bocp-analyze", "", argparse::default_arguments::none);
+    parser.add_argument("-h", "--help").flag().help("Show help");
+    parser.add_argument("RUN.bp").nargs(argparse::nargs_pattern::optional).help("Input trajectory");
+    parser.add_argument("--overwrite").flag().help("Replace existing analysis outputs");
+    parser.add_argument("--whole-system").flag().help("Whole-system observables at dump steps");
+    parser.add_argument("--include-equilibration").flag().help("Include saved equilibration in profiles and whole-system data");
+    for (const auto* name : {"--radial-output", "--radial-counts", "--pressure-output"}) {
+      parser.add_argument(name).hidden().action([name](const std::string&) {
+        throw std::invalid_argument(std::string(name) + " was replaced. Use --analysis-output PATH.");
+      });
+    }
     std::optional<double> shared_dr;
     std::string prefix;
     bool match_pressure = false;
-    for (int i = 2; i < argc; ++i) {
-      const std::string flag(argv[i]);
-      if (!seen.insert(flag).second) { throw std::invalid_argument("Repeated option: " + flag); }
-      if (flag == "--radial-output" || flag == "--radial-counts" || flag == "--pressure-output") {
-        throw std::invalid_argument(flag + " was replaced. Use --analysis-output PATH for the combined BP5 dataset.");
+    const auto option   = [&](const char* flag, const char* help, const auto& set) {
+      parser.add_argument(flag).help(help).action([flag, set](const std::string& value) {
+        if (value.empty()) { throw std::invalid_argument(std::string("Empty value for ") + flag); }
+        set(value);
+      });
+    };
+    option("--radial-dr", "Width for f_p and f_c unless overridden", [&](const auto& v) {
+      shared_dr = length(v, "--radial-dr");
+    });
+    option("--fp-dr", "Nearest central ion neighbor shell width", [&](const auto& v) {
+      options.fp_dr = length(v, "--fp-dr");
+    });
+    option("--fc-dr", "Center density width or 'pressure' to match pressure spheres", [&](const auto& v) {
+      match_pressure = v == "pressure";
+      if (!match_pressure) { options.fc_dr = length(v, "--fc-dr"); }
+    });
+    option("--fc-bins", "Number of equal density shells", [&](const auto& v) {
+      options.fc_bins = shell_count(v, "--fc-bins");
+    });
+    option("--g-dr", "Bulk pair distribution bin width", [&](const auto& v) {
+      options.g_dr = length(v, "--g-dr");
+    });
+    option("--g-smax", "Maximum separation (default R in border mode)", [&](const auto& v) {
+      options.smax = length(v, "--g-smax");
+    });
+    option("--g-core-radius", "Core boundary (default R)", [&](const auto& v) {
+      options.core_radius = length(v, "--g-core-radius");
+    });
+    option("--g-mode", "Reference selection: border (default) or core", [&](const auto& v) {
+      if (v == "core") {
+        options.mode = bocp::ReferenceMode::core;
+      } else if (v != "border") {
+        throw std::invalid_argument("--g-mode must be border or core");
       }
-      if (flag == "--overwrite") {
-        options.overwrite = true;
-        continue;
-      }
-      if (flag == "--include-equilibration") {
-        options.equilibration = true;
-        continue;
-      }
-      if (flag == "--whole-system") {
-        options.whole_system = true;
-        continue;
-      }
-      if (++i == argc) { throw std::invalid_argument("Missing value for " + flag); }
-      const std::string value(argv[i]);
-      if (value.empty()) { throw std::invalid_argument("Empty value for " + flag); }
-      if (flag == "--radial-dr") {
-        shared_dr = length(value, flag);
-      } else if (flag == "--fp-dr") {
-        options.fp_dr = length(value, flag);
-      } else if (flag == "--fc-dr") {
-        match_pressure = value == "pressure";
-        if (!match_pressure) { options.fc_dr = length(value, flag); }
-      } else if (flag == "--fc-bins") {
-        options.fc_bins = shell_count(value, flag);
-      } else if (flag == "--g-dr") {
-        options.g_dr = length(value, flag);
-      } else if (flag == "--g-smax") {
-        options.smax = length(value, flag);
-      } else if (flag == "--g-core-radius") {
-        options.core_radius = length(value, flag);
-      } else if (flag == "--g-mode") {
-        if (value == "core") {
-          options.mode = bocp::ReferenceMode::core;
-        } else if (value != "border") {
-          throw std::invalid_argument("--g-mode must be border or core");
-        }
-      } else if (flag == "--pressure-spheres") {
-        options.spheres = shell_count(value, flag);
-      } else if (flag == "--first-step") {
-        options.first = bocp::number<std::uint64_t>(value, flag);
-      } else if (flag == "--last-step") {
-        options.last = bocp::number<std::uint64_t>(value, flag);
-      } else if (flag == "--output-prefix") {
-        prefix = value;
-      } else if (flag == "--analysis-output") {
-        options.analysis_output = value;
-      } else {
-        throw std::invalid_argument("Unknown analysis option: " + flag);
-      }
+    });
+    option("--pressure-spheres", "Number of production pressure spheres", [&](const auto& v) {
+      options.spheres = shell_count(v, "--pressure-spheres");
+    });
+    option("--first-step", "Inclusive first global step", [&](const auto& v) {
+      options.first = bocp::number<std::uint64_t>(v, "--first-step");
+    });
+    option("--last-step", "Inclusive last global step", [&](const auto& v) {
+      options.last = bocp::number<std::uint64_t>(v, "--last-step");
+    });
+    option("--output-prefix", "Output stem (default trajectory stem)", [&](const auto& v) {
+      prefix = v;
+    });
+    option("--analysis-output", "Analysis output path", [&](const auto& v) {
+      options.analysis_output = v;
+    });
+    parser.parse_args(argc, argv);
+    if (parser.is_used("--help")) {
+      if (rank == 0) { std::cout << parser; }
+      return std::nullopt;
     }
-    if ((options.fc_bins != 0U) && seen.contains("--fc-dr")) { throw std::invalid_argument("Choose one of --fc-bins and --fc-dr"); }
+    options.input = parser.present("RUN.bp").value_or("");
+    if (options.input.empty()) { throw std::invalid_argument("Trajectory path required"); }
+    options.overwrite     = parser.is_used("--overwrite");
+    options.equilibration = parser.is_used("--include-equilibration");
+    options.whole_system  = parser.is_used("--whole-system");
+    if ((options.fc_bins != 0U) && parser.is_used("--fc-dr")) { throw std::invalid_argument("Choose one of --fc-bins and --fc-dr"); }
     if (match_pressure) {
       if (options.spheres == 0U) {
         throw std::invalid_argument("--fc-dr pressure requires --pressure-spheres S (use --fc-bins S for density alone)");
@@ -148,7 +135,7 @@ namespace {
     }
     if (!options.fp_dr) { options.fp_dr = shared_dr; }
     if (!options.fc_dr && (options.fc_bins == 0U)) { options.fc_dr = shared_dr; }
-    if (!options.g_dr && (options.core_radius || options.smax || seen.contains("--g-mode"))) {
+    if (!options.g_dr && (options.core_radius || options.smax || parser.is_used("--g-mode"))) {
       throw std::invalid_argument("g options require --g-dr");
     }
     if (options.mode == bocp::ReferenceMode::core && !options.smax) { throw std::invalid_argument("Core mode requires --g-smax"); }
@@ -368,11 +355,7 @@ namespace {
 
 int main(int argc, char** argv) {
   return bocp::mpi_main(argc, argv, "bocp-analyze", [](const int argc, char** argv, const int rank, const int ranks) {
-    if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
-      if (rank == 0) { std::cout << help; }
-    } else {
-      analyze(parse_options(argc, argv), rank, ranks);
-    }
+    if (const auto options = parse_options(argc, argv, rank)) { analyze(*options, rank, ranks); }
     return 0;
   });
 }

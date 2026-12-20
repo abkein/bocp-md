@@ -11,6 +11,7 @@ endif()
 find_package(MPI REQUIRED COMPONENTS CXX)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 find_package(nlohmann_json REQUIRED)
+find_package(argparse CONFIG REQUIRED)
 find_package(adios2 CONFIG REQUIRED COMPONENTS CXX)
 option(BOCP_FAST "Use -ffast-math" OFF)
 set(BOCP_FORCE_TILE_SIZE 256 CACHE STRING "Side length of a force tile in ions")
@@ -49,9 +50,9 @@ add_library(bocp_profiles src/analyzer/pressure.cpp src/analyzer/radial.cpp)
 target_include_directories(bocp_profiles PUBLIC src/analyzer)
 target_link_libraries(bocp_profiles PUBLIC bocp_core)
 add_executable(bocp-analyze src/analyzer/main.cpp src/analyzer/analysis_writer.cpp src/analyzer/trajectory_reader.cpp)
-target_link_libraries(bocp-analyze PRIVATE adios2::cxx bocp_profiles nlohmann_json::nlohmann_json MPI::MPI_CXX)
+target_link_libraries(bocp-analyze PRIVATE argparse::argparse adios2::cxx bocp_profiles nlohmann_json::nlohmann_json MPI::MPI_CXX)
 add_executable(bocp src/driver/main.cpp src/driver/config.cpp)
-target_link_libraries(bocp PRIVATE bocp_force bocp_trajectory nlohmann_json::nlohmann_json)
+target_link_libraries(bocp PRIVATE argparse::argparse bocp_force bocp_trajectory nlohmann_json::nlohmann_json)
 set(bocp_targets bocp_core bocp_dynamics bocp_force bocp_trajectory bocp_profiles bocp-analyze bocp)
 include(cmake/PGO.cmake)
 foreach(target IN LISTS bocp_targets)
@@ -92,6 +93,12 @@ if(BUILD_TESTING)
     set_tests_properties(pressure_mpi_${ranks} PROPERTIES TIMEOUT 90 PROCESSORS ${ranks}
       ENVIRONMENT "OMP_NUM_THREADS=2;OMPI_MCA_rmaps_base_oversubscribe=1;PRTE_MCA_rmaps_default_mapping_policy=:oversubscribe")
   endforeach()
+  add_test(NAME driver_metadata COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/metadata_tests.py --binary $<TARGET_FILE:bocp>
+    --mpiexec ${MPIEXEC_EXECUTABLE} --numproc-flag=${MPIEXEC_NUMPROC_FLAG}
+    --work-dir ${CMAKE_CURRENT_BINARY_DIR}/test-runs)
+  set_tests_properties(driver_metadata PROPERTIES TIMEOUT 90 PROCESSORS 2
+    ENVIRONMENT "OMP_NUM_THREADS=2;OMPI_MCA_rmaps_base_oversubscribe=1;PRTE_MCA_rmaps_default_mapping_policy=:oversubscribe")
   add_test(NAME cli_and_parallel_runs COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_tests.py --binary $<TARGET_FILE:bocp> --analyzer $<TARGET_FILE:bocp-analyze>
     --trajectory-check $<TARGET_FILE:trajectory_tests>

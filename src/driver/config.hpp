@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <nlohmann/json_fwd.hpp>
 #include <string>
 
 namespace bocp {
@@ -15,12 +16,13 @@ namespace bocp {
     int threads{}, benchmark_repeats = 3;
     bool benchmark{}, overwrite{}, help{};
     std::string output = "bocp.csv";
-    std::string metadata_output;
+    std::string metadata_output, id;
+    bool in_place{};
     std::uint64_t dump_every{};
     bool dump_equilibration{}, dump_async{};
     std::string dump_output;
     InitializationOptions initialization{};
   };
-  Config parse_config(const int argc, char** argv);
-  std::string usage() noexcept(true);
+  Config parse_config(const int argc, char** argv, const int rank);
+  nlohmann::json parameters(const Config& config);
 }    // namespace bocp

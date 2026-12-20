@@ -13,187 +13,252 @@
 #include <string>
 #include <string_view>
 
+#include "mpi.hpp"
+#include <argparse/argparse.hpp>
+#include <fstream>
+#include <iostream>
+#include <nlohmann/json.hpp>
+#include <type_traits>
+
 namespace bocp {
-  Config parse_config(const int argc, char** argv) {
-    Config c;
-    std::set<std::string> seen;
-    for (int i = 1; i < argc; ++i) {
-      const std::string option(argv[i]);
-      if (!seen.insert(option).second) { throw std::invalid_argument("Repeated option: " + option); }
-      if (option == "--help" || option == "-h") {
-        c.help = true;
-        continue;
-      }
-      if (option == "--benchmark") {
-        c.benchmark = true;
-        continue;
-      }
-      if (option == "--overwrite") {
-        c.overwrite = true;
-        continue;
-      }
-      if (option == "--pressure-spheres" || option == "--pressure-output") {
-        throw std::invalid_argument(option
-                                    + " moved to bocp-analyze. Save frames with --dump-every K, then run bocp-analyze RUN.bp --pressure-spheres S");
-      }
-      if (option == "--dump-equilibration") {
-        c.dump_equilibration = true;
-        continue;
-      }
-      if (option == "--dump-async") {
-        c.dump_async = true;
-        continue;
-      }
-      const bool known = option == "--particles" || option == "--gamma" || option == "--dt" || option == "--equil-steps" || option == "--steps"
-                      || option == "--seed" || option == "--friction" || option == "--sample-every" || option == "--output" || option == "--threads"
-                      || option == "--benchmark-repeats" || option == "--init" || option == "--min-distance" || option == "--max-tries"
-                      || option == "--bcc-dx" || option == "--bcc-dy" || option == "--bcc-dz" || option == "--dump-every"
-                      || option == "--dump-output";
-      if (!known) { throw std::invalid_argument("Unknown option: " + option); }
-      if (++i == argc) { throw std::invalid_argument("Missing value for " + option); }
-      const std::string_view value(argv[i]);
-      if (option == "--particles") {
-        c.particles = number<std::size_t>(value, option);
-      } else if (option == "--gamma") {
-        c.gamma = number<double>(value, option);
-      } else if (option == "--dt") {
-        c.dt = number<double>(value, option);
-      } else if (option == "--equil-steps") {
-        c.equil_steps = number<std::uint64_t>(value, option);
-      } else if (option == "--steps") {
-        c.steps = number<std::uint64_t>(value, option);
-      } else if (option == "--seed") {
-        c.seed = number<std::uint64_t>(value, option);
-      } else if (option == "--friction") {
-        c.friction = number<double>(value, option);
-      } else if (option == "--sample-every") {
-        c.sample_every = number<std::uint64_t>(value, option);
-      } else if (option == "--threads") {
-        c.threads = number<int>(value, option);
-      } else if (option == "--benchmark-repeats") {
-        c.benchmark_repeats = number<int>(value, option);
-      } else if (option == "--init") {
+  namespace {
+    using Json   = nlohmann::json;
+    namespace fs = std::filesystem;
+
+    // One mapping for CLI names, JSON keys, help, types and parameter round trips.
+    template <class Settings, class Visit>
+    void fields(Settings& c, const Visit& visit) {
+      visit("--particles", "particles", c.particles, "Requested ion count");
+      visit("--gamma", "gamma_target", c.gamma, "Target coupling (T = 1/Gamma)");
+      visit("--dt", "dt", c.dt, "Timestep in Coulomb time units");
+      visit("--equil-steps", "equil_steps", c.equil_steps, "Langevin steps (0 for immediate NVE)");
+      visit("--steps", "production_steps", c.steps, "Production steps");
+      visit("--seed", "seed", c.seed, "Unsigned 64-bit seed (default 1)");
+      visit("--friction", "friction", c.friction, "Langevin friction (default 0.09)");
+      visit("--sample-every", "sample_every", c.sample_every, "Sample stride within each phase (default 100)");
+      visit("--threads", "omp_threads_per_rank", c.threads, "OpenMP threads per rank (default from runtime)");
+      visit("--init", "initialization", c.initialization.method, "uniform (default) or bcc");
+      visit("--min-distance", "min_distance", c.initialization.min_distance, "Uniform minimum separation (default 0.1)");
+      visit("--max-tries", "max_tries", c.initialization.max_tries, "Uniform placement attempts per ion (default 10000)");
+      visit("--bcc-dx", "bcc_dx", c.initialization.bcc_offset.x, "BCC displacement along x in cell units");
+      visit("--bcc-dy", "bcc_dy", c.initialization.bcc_offset.y, "BCC displacement along y in cell units");
+      visit("--bcc-dz", "bcc_dz", c.initialization.bcc_offset.z, "BCC displacement along z in cell units");
+      visit("--output", "output", c.output, "CSV path (default bocp.csv), metadata beside it as .json");
+      visit("--dump-every", "dump_every", c.dump_every, "BP5 trajectory stride (default off)");
+      visit("--dump-output", "dump_output", c.dump_output, "Trajectory directory (default <output stem>.bp)");
+      visit("--dump-equilibration", "dump_equilibration", c.dump_equilibration, "Also save equilibration frames");
+      visit("--dump-async", "dump_async", c.dump_async, "Overlap BP5 writing with integration");
+      visit("--benchmark", "benchmark", c.benchmark, "Time force evaluation only");
+      visit("--benchmark-repeats", "benchmark_repeats", c.benchmark_repeats, "Timed force evaluations (default 3)");
+    }
+
+    template <class T>
+    void assign(T& dest, const Json& value, const std::string& flag, const bool cli) {
+      if constexpr (std::is_same_v<T, Initialization>) {
         if (value == "uniform") {
-          c.initialization.method = Initialization::uniform;
+          dest = Initialization::uniform;
         } else if (value == "bcc") {
-          c.initialization.method = Initialization::bcc;
+          dest = Initialization::bcc;
         } else {
           throw std::invalid_argument("--init must be uniform or bcc");
         }
-      } else if (option == "--min-distance") {
-        c.initialization.min_distance = number<double>(value, option);
-      } else if (option == "--max-tries") {
-        c.initialization.max_tries = number<std::size_t>(value, option);
-      } else if (option == "--bcc-dx") {
-        c.initialization.bcc_offset.x = number<double>(value, option);
-      } else if (option == "--bcc-dy") {
-        c.initialization.bcc_offset.y = number<double>(value, option);
-      } else if (option == "--bcc-dz") {
-        c.initialization.bcc_offset.z = number<double>(value, option);
-      } else if (option == "--dump-every") {
-        c.dump_every = number<std::uint64_t>(value, option);
-      } else if (option == "--dump-output") {
-        c.dump_output = std::string(value);
+      } else if constexpr (std::is_same_v<T, std::string>) {
+        dest = value.get<std::string>();
+        if (dest.find('\0') != std::string::npos) { throw std::invalid_argument("Invalid string for " + flag); }
+      } else if constexpr (std::is_same_v<T, bool>) {
+        dest = value.get<bool>();
       } else {
-        c.output = std::string(value);
+        if (!cli && !(std::floating_point<T> ? value.is_number() : value.is_number_integer())) {
+          throw std::invalid_argument("Invalid JSON number for " + flag);
+        }
+        dest = number<T>(cli ? value.get<std::string>() : value.dump(), flag);
       }
     }
-    if (c.help) { return c; }
-    if (!seen.contains("--particles")) { throw std::invalid_argument("--particles is required"); }
-    if (!c.benchmark) {
-      for (const auto* required : {"--gamma", "--dt", "--equil-steps", "--steps"}) {
-        if (!seen.contains(required)) { throw std::invalid_argument(std::string(required) + " is required"); }
+
+    void validate(Config& c, const std::set<std::string>& seen) {
+      if (!seen.contains("--particles")) { throw std::invalid_argument("--particles is required"); }
+      if (!c.benchmark) {
+        for (const auto* required : {"--gamma", "--dt", "--equil-steps", "--steps"}) {
+          if (!seen.contains(required)) { throw std::invalid_argument(std::string(required) + " is required"); }
+        }
+        if (seen.contains("--benchmark-repeats")) { throw std::invalid_argument("--benchmark-repeats requires --benchmark"); }
       }
-      if (seen.contains("--benchmark-repeats")) { throw std::invalid_argument("--benchmark-repeats requires --benchmark"); }
+      if (c.particles == 0 || c.particles > static_cast<std::size_t>(INT_MAX / 3)) {
+        throw std::invalid_argument("--particles must be between 1 and INT_MAX/3");
+      }
+      if (!(c.gamma > 0.0) || !finite_or_unchecked(c.gamma) || !finite_or_unchecked(1.0 / c.gamma)) {
+        throw std::invalid_argument("--gamma must be finite and positive with finite reciprocal");
+      }
+      if (!(c.dt > 0.0) || !finite_or_unchecked(c.dt)) { throw std::invalid_argument("--dt must be finite and positive"); }
+      if (!(c.friction >= 0.0) || !finite_or_unchecked(c.friction)) { throw std::invalid_argument("--friction must be finite and nonnegative"); }
+      if (c.sample_every == 0) { throw std::invalid_argument("--sample-every must be positive"); }
+      if (c.steps == 0 && !c.benchmark) { throw std::invalid_argument("--steps must be positive"); }
+      constexpr auto maximum = std::numeric_limits<std::uint64_t>::max() / 2;
+      if (c.equil_steps > maximum || c.steps > maximum || c.steps > maximum - c.equil_steps
+          || !finite_or_unchecked(static_cast<double>(c.equil_steps + c.steps) * c.dt)) {
+        throw std::invalid_argument("Run length or total time is too large");
+      }
+      if ((seen.contains("--threads") && c.threads <= 0) || c.benchmark_repeats <= 0) {
+        throw std::invalid_argument("Thread and benchmark repeat counts must be positive");
+      }
+      if (c.output.empty()) { throw std::invalid_argument("--output cannot be empty"); }
+      const std::filesystem::path main_path(c.output);
+      c.metadata_output = std::filesystem::path(main_path).replace_extension(".json").string();
+      require_distinct_paths(c.output, c.metadata_output);
+      if (seen.contains("--dump-every") && (c.benchmark || c.dump_every == 0)) {
+        throw std::invalid_argument("--dump-every requires a positive stride and a simulation run");
+      }
+      if ((seen.contains("--dump-output") || c.dump_equilibration || c.dump_async) && (c.dump_every == 0U)) {
+        throw std::invalid_argument("--dump-output, --dump-equilibration and --dump-async require --dump-every");
+      }
+      if (c.dump_every != 0U) {
+        if (!seen.contains("--dump-output")) { c.dump_output = std::filesystem::path(main_path).replace_extension(".bp").string(); }
+        if (c.dump_output.empty()) { throw std::invalid_argument("--dump-output requires a nonempty path"); }
+        require_distinct_paths(c.output, c.dump_output);
+        require_distinct_paths(c.metadata_output, c.dump_output);
+      }
+      if (!(c.initialization.min_distance >= 0.0) || !finite_or_unchecked(c.initialization.min_distance)) {
+        throw std::invalid_argument("--min-distance must be finite and nonnegative");
+      }
+      if (c.initialization.max_tries == 0) { throw std::invalid_argument("--max-tries must be positive"); }
+      for (const double d : {c.initialization.bcc_offset.x, c.initialization.bcc_offset.y, c.initialization.bcc_offset.z}) {
+        if (!finite_or_unchecked(d) || d < 0.0 || d >= 1.0) { throw std::invalid_argument("BCC offsets must be in [0,1) cell units"); }
+      }
+      if (c.initialization.method == Initialization::uniform
+          && (seen.contains("--bcc-dx") || seen.contains("--bcc-dy") || seen.contains("--bcc-dz"))) {
+        throw std::invalid_argument("BCC offsets require --init bcc");
+      }
+      if (c.initialization.method == Initialization::bcc && (seen.contains("--min-distance") || seen.contains("--max-tries"))) {
+        throw std::invalid_argument("--min-distance and --max-tries apply only to --init uniform");
+      }
     }
-    if (c.particles == 0 || c.particles > static_cast<std::size_t>(INT_MAX / 3)) {
-      throw std::invalid_argument("--particles must be between 1 and INT_MAX/3");
+
+    Json read_input(const fs::path& path) {
+      std::ifstream input(path);
+      if (!input) { throw std::runtime_error("Cannot open metadata " + path.string()); }
+      auto j = Json::parse(input);
+      if (!j.is_object()) { throw std::invalid_argument("Metadata must be a JSON object"); }
+      const bool previous = j.value("driver_run", false) || j.contains("bocp_version");
+      if (j.contains("requested_particles")) { j["particles"] = j.at("requested_particles"); }
+      // Older records included both sets of initialization defaults.
+      if (previous) {
+        if (j.value("initialization", "uniform") == "bcc") {
+          j.erase("min_distance");
+          j.erase("max_tries");
+        } else {
+          j.erase("bcc_dx");
+          j.erase("bcc_dy");
+          j.erase("bcc_dz");
+        }
+        if (j.value("dump_every", Json(nullptr)) == 0) {
+          j.erase("dump_every");
+          if (j.value("dump_output", "") == "") { j.erase("dump_output"); }
+        }
+      }
+      return j;
     }
-    if (!(c.gamma > 0.0) || !finite_or_unchecked(c.gamma) || !finite_or_unchecked(1.0 / c.gamma)) {
-      throw std::invalid_argument("--gamma must be finite and positive with finite reciprocal");
+
+    Config parse_root(const int argc, char** argv) {
+      Config c;
+      argparse::ArgumentParser parser("bocp", "", argparse::default_arguments::none);
+      parser.add_description("BOCP simulation. Supply particles, gamma, dt, equil-steps and steps via JSON or CLI. CLI takes precedence.");
+      parser.add_argument("-h", "--help").flag().help("Show help");
+      parser.add_argument("--metadata").help("Read parameters from JSON (default bocp.json when present)");
+      parser.add_argument("--overwrite").flag().help("Replace previous outputs");
+      for (const auto* name : {"--pressure-output", "--pressure-spheres"}) {
+        parser.add_argument(name).hidden().action([](const std::string&) {
+          throw std::invalid_argument("Pressure moved to bocp-analyze. Save frames with --dump-every K.");
+        });
+      }
+      fields(c, [&](const char* flag, const char*, const auto& dest, const char* help) {
+        auto& arg = parser.add_argument(flag).help(help);
+        if constexpr (std::is_same_v<std::decay_t<decltype(dest)>, bool>) { arg.flag(); }
+      });
+      parser.parse_args(argc, argv);
+      if (parser.is_used("--help")) {
+        std::cout << parser;
+        c.help = true;
+        return c;
+      }
+      c.overwrite         = parser.is_used("--overwrite");
+      const auto path     = parser.present("--metadata").value_or("bocp.json");
+      const bool input    = parser.is_used("--metadata") || fs::exists(path);
+      auto j              = input ? read_input(path) : Json::object();
+      const bool previous = j.value("driver_run", false) || j.contains("bocp_version");
+      for (const auto* key : {"driver_run", "bocp_version", "units", "model", "initialization_rng", "fast_math", "requested_particles",
+                              "bcc_lattice_spacing", "bcc_iterations", "radius", "mpi_ranks", "force_tile_size", "scratch_bytes_per_rank",
+                              "particle_state_bytes_per_rank", "system_pressure_definition", "elapsed_seconds"}) {
+        j.erase(key);
+      }
+      std::set<std::string> seen;
+      fields(c, [&](const char* flag, const char* key, auto& dest, const char*) {
+        const bool cli = parser.is_used(flag);
+        if (cli) {
+          if constexpr (std::is_same_v<std::decay_t<decltype(dest)>, bool>) {
+            dest = true;
+          } else {
+            assign(dest, parser.get<std::string>(flag), flag, true);
+          }
+        } else if (j.contains(key)) {
+          assign(dest, j.at(key), flag, false);
+        } else {
+          return;
+        }
+        seen.insert(flag);
+        j.erase(key);
+      });
+      if (!j.empty()) { throw std::invalid_argument("Unknown metadata field: " + j.begin().key()); }
+      validate(c, seen);
+      if (input) {
+        require_distinct_paths(path, c.output);
+        if (c.dump_every != 0) { require_distinct_paths(path, c.dump_output); }
+        c.in_place = fs::weakly_canonical(fs::absolute(path)) == fs::weakly_canonical(fs::absolute(c.metadata_output));
+        if (!c.in_place) {
+          require_distinct_paths(path, c.metadata_output);
+        } else if (previous && !c.overwrite) {
+          throw std::invalid_argument("Metadata already used for a run: " + path + " (use --overwrite)");
+        }
+      }
+      return c;
     }
-    if (!(c.dt > 0.0) || !finite_or_unchecked(c.dt)) { throw std::invalid_argument("--dt must be finite and positive"); }
-    if (!(c.friction >= 0.0) || !finite_or_unchecked(c.friction)) { throw std::invalid_argument("--friction must be finite and nonnegative"); }
-    if (c.sample_every == 0) { throw std::invalid_argument("--sample-every must be positive"); }
-    if (c.steps == 0 && !c.benchmark) { throw std::invalid_argument("--steps must be positive"); }
-    constexpr auto maximum = std::numeric_limits<std::uint64_t>::max() / 2;
-    if (c.equil_steps > maximum || c.steps > maximum || c.steps > maximum - c.equil_steps
-        || !finite_or_unchecked(static_cast<double>(c.equil_steps + c.steps) * c.dt)) {
-      throw std::invalid_argument("Run length or total time is too large");
-    }
-    if ((seen.contains("--threads") && c.threads <= 0) || c.benchmark_repeats <= 0) {
-      throw std::invalid_argument("Thread and benchmark repeat counts must be positive");
-    }
-    if (c.output.empty()) { throw std::invalid_argument("--output cannot be empty"); }
-    const std::filesystem::path main_path(c.output);
-    c.metadata_output = std::filesystem::path(main_path).replace_extension(".json").string();
-    require_distinct_paths(c.output, c.metadata_output);
-    if (seen.contains("--dump-every") && (c.benchmark || c.dump_every == 0)) {
-      throw std::invalid_argument("--dump-every requires a positive stride and a simulation run");
-    }
-    if ((seen.contains("--dump-output") || c.dump_equilibration || c.dump_async) && (c.dump_every == 0U)) {
-      throw std::invalid_argument("--dump-output, --dump-equilibration and --dump-async require --dump-every");
-    }
-    if (c.dump_every != 0U) {
-      if (!seen.contains("--dump-output")) { c.dump_output = std::filesystem::path(main_path).replace_extension(".bp").string(); }
-      if (c.dump_output.empty()) { throw std::invalid_argument("--dump-output requires a nonempty path"); }
-      require_distinct_paths(c.output, c.dump_output);
-      require_distinct_paths(c.metadata_output, c.dump_output);
-    }
-    if (!(c.initialization.min_distance >= 0.0) || !finite_or_unchecked(c.initialization.min_distance)) {
-      throw std::invalid_argument("--min-distance must be finite and nonnegative");
-    }
-    if (c.initialization.max_tries == 0) { throw std::invalid_argument("--max-tries must be positive"); }
-    for (const double d : {c.initialization.bcc_offset.x, c.initialization.bcc_offset.y, c.initialization.bcc_offset.z}) {
-      if (!finite_or_unchecked(d) || d < 0.0 || d >= 1.0) { throw std::invalid_argument("BCC offsets must be in [0,1) cell units"); }
-    }
-    if (c.initialization.method == Initialization::uniform && (seen.contains("--bcc-dx") || seen.contains("--bcc-dy") || seen.contains("--bcc-dz"))) {
-      throw std::invalid_argument("BCC offsets require --init bcc");
-    }
-    if (c.initialization.method == Initialization::bcc && (seen.contains("--min-distance") || seen.contains("--max-tries"))) {
-      throw std::invalid_argument("--min-distance and --max-tries apply only to --init uniform");
-    }
-    return c;
+  }    // namespace
+
+  Json parameters(const Config& config) {
+    Json result = Json::object();
+    fields(config, [&](const char*, const char* key, const auto& value, const char*) {
+      if constexpr (std::is_same_v<std::decay_t<decltype(value)>, Initialization>) {
+        result[key] = value == Initialization::bcc ? "bcc" : "uniform";
+      } else {
+        result[key] = value;
+      }
+    });
+    if (!config.benchmark) { result.erase("benchmark_repeats"); }
+    if (config.threads == 0) { result.erase("omp_threads_per_rank"); }
+    return result;
   }
 
-  std::string usage() noexcept(true) {
-    return R"(Usage:
-  bocp --particles N --gamma G --dt DT --equil-steps E --steps S [options]
-  bocp --particles N --benchmark [options]
-
-Exact Coulomb BOCP in a reflecting sphere, in units m=q=r_s=1.
-Langevin equilibration is followed by velocity-Verlet NVE production.
-
-Required for simulation:
-  --particles N          Number of ions (positive integer)
-  --gamma G              Target coupling; initial/equilibration T = 1/G
-  --dt DT                Timestep in Coulomb time units
-  --equil-steps E         Langevin steps; zero starts NVE immediately
-  --steps S              Production steps (positive integer)
-
-Options:
-  --init MODE            uniform (default) or bcc
-  --min-distance D       Minimum uniform-init separation in r_s (default 0.1; zero disables)
-  --max-tries MAXTRY     Candidate positions per uniform-init ion (default 10000)
-  --bcc-dx DX            BCC cell displacement along x in [0,1) (default 0)
-  --bcc-dy DY            BCC cell displacement along y in [0,1) (default 0)
-  --bcc-dz DZ            BCC cell displacement along z in [0,1) (default 0)
-  --friction F           Langevin friction (default 0.09; zero disables it)
-  --seed SEED            Unsigned 64-bit seed (default 1)
-  --sample-every K        Sample interval within each phase (default 100)
-  --threads T            OpenMP threads per rank (default OMP_NUM_THREADS/runtime)
-  --output PATH          CSV output (default bocp.csv); metadata in <output stem>.json
-  --dump-every K         Save a BP5 frame every K production steps (default off)
-  --dump-output PATH     Trajectory dataset (default <output stem>.bp)
-  --dump-equilibration   Include equilibration frames at the same stride
-  --dump-async           Overlap BP5 writes with integration (requires --dump-every)
-  --overwrite            Explicitly permit replacement of existing output
-  --benchmark            Time force evaluations of a fixed random configuration
-  --benchmark-repeats K  Timed evaluations, after one warmup (default 3)
-  --help, -h             Show this help
-
-Initial state, phase boundaries and final state are always sampled.
-Analyze trajectories with bocp-analyze. Use --help with mpiexec or directly.
-)";
+  Config parse_config(const int argc, char** argv, const int rank) {
+    Config c;
+    std::string data;
+    if (rank == 0) {
+      c = parse_root(argc, argv);
+      if (!c.help) { data = parameters(c).dump(); }
+      if (data.size() > INT_MAX) { throw std::invalid_argument("Configuration too large"); }
+    }
+    int length = static_cast<int>(data.size());
+    mpi_check(MPI_Bcast(&length, 1, MPI_INT, 0, MPI_COMM_WORLD), "MPI_Bcast(config length)");
+    if (length == 0) {
+      c.help = true;
+      return c;
+    }
+    data.resize(length);
+    mpi_check(MPI_Bcast(data.data(), length, MPI_CHAR, 0, MPI_COMM_WORLD), "MPI_Bcast(config)");
+    if (rank != 0) {
+      const auto j = Json::parse(data);
+      fields(c, [&](const char* flag, const char* key, auto& dest, const char*) {
+        if (j.contains(key)) { assign(dest, j.at(key), flag, false); }
+      });
+    }
+    return c;
   }
 }    // namespace bocp

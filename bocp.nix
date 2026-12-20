@@ -3,6 +3,7 @@
   stdenv,
   cmake,
   mpi,
+  argparse,
   nlohmann_json,
   adios2,
   python3,
@@ -50,6 +51,7 @@ stdenv.mkDerivation {
   nativeBuildInputs = [ cmake ] ++ lib.optional enablePgo mpiCheckPhaseHook;
   buildInputs = [
     mpi
+    argparse
     nlohmann_json
     adios2
   ];

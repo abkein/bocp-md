@@ -38,11 +38,6 @@ namespace bocp {
       file.close();
       if (!file) { throw std::runtime_error("Failed to close " + path + ": " + safe_strerror(errno)); }
     }
-    void replace(const std::string& text) {
-      close();
-      open(true);
-      write(text);
-    }
 
    private:
     void open(const bool overwrite) {
