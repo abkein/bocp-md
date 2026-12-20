@@ -2,9 +2,11 @@
   lib,
   stdenv,
   cmake,
+  pkg-config,
   mpi,
   argparse,
   nlohmann_json,
+  hdf5-mpi,
   adios2,
   python3,
   mpiCheckPhaseHook,
@@ -48,14 +50,19 @@ stdenv.mkDerivation {
       || lib.hasSuffix ".py" name;
   };
 
-  nativeBuildInputs = [ cmake ] ++ lib.optional enablePgo mpiCheckPhaseHook;
+  nativeBuildInputs = [
+    cmake
+    pkg-config
+  ]
+  ++ lib.optional enablePgo mpiCheckPhaseHook;
   buildInputs = [
     mpi
     argparse
     nlohmann_json
     adios2
+    hdf5-mpi
   ];
-  nativeCheckInputs = [ python3 ];
+  nativeCheckInputs = [ (python3.withPackages (ps: [ ps.h5py ])) ];
   doCheck = true;
   env = lib.optionalAttrs (arch != null) { NIX_CFLAGS_COMPILE = "-march=${arch}"; };
   cmakeFlags = [

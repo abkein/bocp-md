@@ -45,5 +45,6 @@ namespace bocp {
     explicit ProfileCounts(const ProfileGrids& grids);
     Counts fp, fc, cab, mab;
   };
+  std::vector<double> normalized_profile(const RadialGrid& grid, const Counts& counts, const std::size_t frames, const Counts& references = {});
   ProfileCounts count_profiles(const Vectors& positions, const ProfileGrids& grids);
 }    // namespace bocp

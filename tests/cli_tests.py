@@ -9,6 +9,8 @@ import subprocess
 from itertools import pairwise
 from pathlib import Path
 
+import h5py
+
 SIMULATION_FIELDS = [
     "phase",
     "step",
@@ -79,26 +81,65 @@ def main():
     def profile_path(path, suffix):
         return path.with_name(path.stem + "-" + suffix)
 
-    def bp_frames(dataset):
-        result = invoke(["analysis", str(dataset)], binary=args.trajectory_check)
-        return [json.loads(line) for line in result.stdout.splitlines()]
+    def h5_frames(dataset):
+        with h5py.File(dataset) as f:
+            assert f.attrs["analysis_schema"] == f.attrs["trajectory_schema"] == 1
+            assert f.attrs["analysis_schema"].dtype == f.attrs["trajectory_schema"].dtype == "uint32"
+            n = f.attrs["frames"]
+            assert f["step"].shape == f["phase"].shape == (n,)
+            assert f["step"].dtype == "uint64" and f["phase"].dtype == "uint8"
+            columns = {key: f[key][:].tolist() for key in ("step", "phase")}
+            if "whole_system" in f:
+                assert set(f["whole_system"]) == set(SIMULATION_FIELDS[2:-1])
+                for name, data in f["whole_system"].items():
+                    assert data.shape == (n,)
+                    assert data.dtype == ("uint64" if name == "phase_step" else "float64")
+                    columns[name] = data[:].tolist()
+            if "spheres" in f:
+                spheres = f["spheres"]
+                radii = spheres["radii"][:]
+                assert radii[0] == f.attrs["radius"] and all(a > b for a, b in pairwise(radii))
+                for name, data in spheres.items():
+                    if name != "radii":
+                        assert data.dtype == "float64" and data.shape == (n, len(radii))
+                        columns["sphere_" + name] = data[:].tolist()
+            for key, name in (
+                ("f_p/counts", "fp_counts"),
+                ("f_c/counts", "fc_counts"),
+                ("g/cab", "g_cab"),
+                ("g/mab", "g_mab"),
+            ):
+                if key in f:
+                    assert f[key].dtype == "uint64" and f[key].shape[0] == n
+                    columns[name] = f[key][:].tolist()
+            return [dict(zip(columns, values, strict=True)) for values in zip(*columns.values(), strict=True)]
 
     def analysis_frames(output):
-        return bp_frames(profile_path(output, "analysis.bp"))
+        return h5_frames(profile_path(output, "analysis.h5"))
+
+    def check_metadata(output):
+        metadata = read_metadata(output)
+        with h5py.File(profile_path(output, "analysis.h5")) as f:
+            for name, value in metadata.items():
+                if name != "elapsed_seconds":
+                    assert f.attrs[name] == value, (name, f.attrs[name], value)
+            assert 0 <= f.attrs["equilibration_start"] <= f.attrs["production_start"] <= f.attrs["production_end"]
+        for suffix in ("analysis.json", "whole-system.csv", "analysis.bp"):
+            assert not profile_path(output, suffix).exists()
 
     def check_system_rows(offline, driver):
         for actual, expected in zip(offline, driver, strict=True):
-            for field in ("phase", "step", "phase_step", "time"):
-                assert actual[field] == expected[field], (field, actual, expected)
+            assert actual["phase"] == int(expected["phase"] == "production")
+            for field in ("step", "phase_step", "time"):
+                assert actual[field] == float(expected[field])
             for field in SIMULATION_FIELDS[4:-1]:
-                assert math.isclose(float(actual[field]), float(expected[field]), abs_tol=3e-11, rel_tol=3e-11), (
+                assert math.isclose(actual[field], float(expected[field]), abs_tol=3e-11, rel_tol=3e-11), (
                     actual["step"],
                     field,
-                    actual[field],
-                    expected[field],
                 )
 
     assert "--particles" in invoke(["--help"], ranks=2).stdout
+    assert invoke(["--help"], ranks=2, binary=args.analyzer).stdout.count("Usage:") == 1
     base = [
         "--particles",
         "521",
@@ -129,15 +170,14 @@ def main():
         pressure_rows = analysis_frames(output)
         assert not profile_path(output, "pressure.csv").exists()
         production_rows = [row for row in rows if row["phase"] == "production"]
-        system_rows = read_csv(output.with_name(output.stem + "-whole-system.csv"), SIMULATION_FIELDS[:-1])
-        check_system_rows(system_rows, production_rows)
+        check_metadata(output)
+        check_system_rows(pressure_rows, production_rows)
         assert [int(row["step"]) for row in pressure_rows] == [5, 9, 13, 14]
         assert len(pressure_rows) == len(production_rows)
-        for row, pressure, csv_sample in zip(production_rows, pressure_rows, system_rows, strict=True):
+        for row, pressure in zip(production_rows, pressure_rows, strict=True):
             assert int(row["step"]) == pressure["step"]
             assert pressure["phase"] == 1
-            for key in SIMULATION_FIELDS[1:-1]:
-                assert float(csv_sample[key]) == pressure[key]
+            assert pressure["sphere_pressure"][0] == pressure["sphere_pressure_restricted"][0]
             energy_pressure = (
                 2 * float(row["kinetic_per_ion"])
                 + float(row["pair_per_ion"])
@@ -442,6 +482,7 @@ def main():
     assert read_metadata(output)["seed"] == 2**64 - 1
     analyze(output, "--pressure-spheres", "1", "--overwrite", ranks=3)
     pressure_rows = analysis_frames(output)
+    check_metadata(output)
     assert [int(row["step"]) for row in pressure_rows] == [0, 200]
     assert abs(float(rows[-1]["total_per_ion"]) - float(rows[0]["total_per_ion"])) < 1e-6
 
@@ -562,31 +603,44 @@ def main():
         if not (row["phase"] == "equilibration" and row["step"] == "5")
     ]
     analyze(output, "--whole-system", "--include-equilibration", "--overwrite", ranks=3)
-    system_rows = read_csv(profile_path(output, "whole-system.csv"), SIMULATION_FIELDS[:-1])
+    check_metadata(output)
+    system_rows = analysis_frames(output)
     check_system_rows(system_rows, reference_samples)
     # A one-frame selection still uses the preceding dump's impulse. Pick a frame with a wall hit.
     hit = next(
         row
         for row in system_rows
-        if row["phase"] == "production" and float(row["pressure"]) < float(saved[int(row["step"])]["p0"]) - 1e-8
+        if row["phase"] == 1 and float(row["pressure"]) < float(saved[int(row["step"])]["p0"]) - 1e-8
     )
     prefix = args.work_dir / "single-dump"
     analyze(
         output,
         "--whole-system",
         "--first-step",
-        hit["step"],
+        str(hit["step"]),
         "--last-step",
-        hit["step"],
+        str(hit["step"]),
         "--output-prefix",
         str(prefix),
         "--overwrite",
     )
-    assert read_csv(profile_path(prefix, "whole-system.csv"), SIMULATION_FIELDS[:-1]) == [hit]
+    assert analysis_frames(prefix) == [hit]
 
     def verify_profiles(path, steps):
-        """Reconstruct every JSON value using only its emitted counts and edges."""
-        summary = json.loads(profile_path(path, "analysis.json").read_text())
+        """Reconstruct normalized values independently from per-frame counts and edges."""
+        with h5py.File(profile_path(path, "analysis.h5")) as f:
+            summary = {k: f.attrs[k] for k in ("frames", "radius")}
+            for key in ("f_p", "f_c", "g"):
+                if key in f:
+                    group = f[key]
+                    summary[key] = dict(group.attrs)
+                    for name in ("bin_edges", "values"):
+                        assert group[name].dtype == "float64"
+                        summary[key][name] = group[name][:].tolist()
+                    if key == "g":
+                        for name in ("cab", "mab"):
+                            assert group[name + "_total"].dtype == "uint64"
+                            summary[key][name] = group[name + "_total"][:].tolist()
         assert summary["frames"] == len(steps) and summary["radius"] == 2
         assert "pressure_radii_over_R" not in summary
         frames = analysis_frames(path)
@@ -613,7 +667,7 @@ def main():
             volumes = [b**3 - a**3 for a, b in pairwise(edges)]
             for value, n, m, volume in zip(data["values"], numerators, samples, volumes, strict=True):
                 if m == 0:
-                    assert value is None and n == 0
+                    assert math.isnan(value) and n == 0
                 else:
                     assert math.isclose(value, n / (m * volume), rel_tol=1e-14)
             rows_by_profile[profile] = counts
@@ -636,7 +690,12 @@ def main():
         ranks=3,
     )
     verify_profiles(output, [2, 4, 5, 7])
-    assert [row["step"] for row in analysis_frames(output) if "sphere_pressure" in row] == [5, 7]
+    for row in analysis_frames(output):
+        for key, values in row.items():
+            if key.startswith("sphere_"):
+                assert all(math.isnan(value) == (row["phase"] == 0) for value in values)
+    with h5py.File(profile_path(output, "analysis.h5")) as f:
+        assert (f.attrs["first_step"], f.attrs["last_step"], f.attrs["include_equilibration"]) == (2, 7, 1)
 
     fixture = args.work_dir / "radial-fixture.bp"
     invoke(["fixture", str(fixture)], binary=args.trajectory_check)
@@ -673,6 +732,15 @@ def main():
                 kinetic = sum(i**2 for i in inside)
                 ion_ion = sum(1 / abs(x[i] - x[j]) for i in inside for j in inside if j > i)
                 background = -sum(x[i] ** 2 for i in inside)
+                restricted = sum(
+                    x[i] * (x[i] - x[j]) / abs(x[i] - x[j]) ** 3 for i in inside for j in range(len(x)) if i != j
+                )
+                assert math.isclose(frame["sphere_ion_ion_restricted"][k], restricted, abs_tol=1e-12)
+                assert math.isclose(
+                    frame["sphere_pressure_restricted"][k],
+                    (kinetic + restricted + background) / (4 * math.pi * radius**3),
+                    abs_tol=1e-12,
+                )
                 assert frame["sphere_kinetic"][k] == kinetic
                 assert math.isclose(frame["sphere_ion_ion"][k], ion_ion, abs_tol=1e-12)
                 assert frame["sphere_ion_background"][k] == background
@@ -713,7 +781,7 @@ def main():
     assert analysis_frames(fixture) == saved_density
     failure = analyze(fixture, "--g-dr", "0.5", "--output-prefix", str(prefix), success=False)
     assert "--output-prefix" in failure.stderr and "--overwrite" in failure.stderr
-    custom = separate / "custom.bp"
+    custom = separate / "custom.h5"
     analyze(
         fixture,
         "--pressure-spheres",
@@ -724,7 +792,7 @@ def main():
         str(custom),
         "--overwrite",
     )
-    assert len(bp_frames(custom)) == 2
+    assert len(h5_frames(custom)) == 2
     failure = analyze(fixture, "--fp-dr", "1", "--output-prefix", str(fixture / "inside"), "--overwrite", success=False)
     assert "must be different files" in failure.stderr
 
@@ -759,11 +827,11 @@ def main():
 
     analyze(fixture, "--g-dr", "0.5", "--last-step", "0", "--overwrite")
     summary, _ = verify_profiles(fixture, [0])
-    assert summary["g"]["values"][0] == 0 and summary["g"]["values"][-1] is None
+    assert summary["g"]["values"][0] == 0 and math.isnan(summary["g"]["values"][-1])
 
     analyze(fixture, "--g-dr", "0.5", "--g-mode", "core", "--g-smax", "2", "--last-step", "0", "--overwrite")
     summary, _ = verify_profiles(fixture, [0])
-    assert summary["g"]["values"] == [None] * 4
+    assert len(summary["g"]["values"]) == 4 and all(map(math.isnan, summary["g"]["values"]))
 
     analyze(fixture, "--radial-dr", "0.7", "--fc-bins", "3", "--overwrite")
     summary, _ = verify_profiles(fixture, [0, 1])
@@ -794,7 +862,7 @@ def main():
         failure = analyze(fixture, "--radial-dr", "1", old, "old.csv", success=False)
         assert "was replaced" in failure.stderr
 
-    alias = profile_path(fixture, "analysis.json")
+    alias = profile_path(fixture, "analysis.h5")
     alias.unlink()
     alias.hardlink_to(fixture / "md.idx")
     before = alias.read_bytes()

@@ -51,6 +51,10 @@ namespace bocp {
     double sum{}, correction{};
   };
 
+  inline constexpr std::array<const char*, 8> observable_names{
+      "temperature",           "kinetic_per_ion", "pair_per_ion", "background_per_ion", "background_self_per_ion",
+      "electrostatic_per_ion", "total_per_ion",   "pressure"};
+
   struct Observables {
     double temperature, kinetic, pair, background, background_self;
     double electrostatic, total, pressure;

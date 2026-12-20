@@ -1,4 +1,5 @@
 #include "radial.hpp"
+#include "build_options.hpp"
 #include "core.hpp"
 #include "neighbor_cells.hpp"
 
@@ -156,4 +157,23 @@ namespace bocp {
     if (!counts.cab.empty()) { count_bulk(positions, radii, grids, counts); }
     return counts;
   }
+
+  std::vector<double> normalized_profile(const RadialGrid& grid, const Counts& counts, const std::size_t frames, const Counts& references) {
+    std::vector<double> values;
+    values.reserve(counts.size());
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+      const auto samples = references.empty() ? frames : references[i];
+      if (samples == 0) {
+        values.push_back(std::numeric_limits<double>::quiet_NaN());
+        continue;
+      }
+      const long double a = grid.edges[i], b = grid.edges[i + 1];
+      const long double denominator = static_cast<long double>(samples) * (b - a) * (b * b + b * a + a * a);
+      const auto value              = static_cast<double>(static_cast<long double>(counts[i]) / denominator);
+      if (!finite_binary64(value)) { throw std::overflow_error("Normalized radial value exceeds float64 range"); }
+      values.push_back(value);
+    }
+    return values;
+  }
+
 }    // namespace bocp

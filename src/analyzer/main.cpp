@@ -3,10 +3,8 @@
 #include "cli.hpp"
 #include "core.hpp"
 #include "mpi.hpp"
-#include "output.hpp"
 #include "pressure.hpp"
 #include "radial.hpp"
-#include "sample.hpp"
 #include "trajectory_reader.hpp"
 
 #include <algorithm>
@@ -14,22 +12,18 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <limits>
 #include <mpi.h>
-#include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace {
   struct Options {
-    std::string input, analysis_output, summary_output, system_output;
+    std::string input, analysis_output;
     std::optional<double> fp_dr, fc_dr, g_dr, smax, core_radius;
     std::size_t fc_bins{}, spheres{};
     bocp::ReferenceMode mode = bocp::ReferenceMode::border;
@@ -113,7 +107,7 @@ namespace {
     option("--output-prefix", "Output stem (default trajectory stem)", [&](const auto& v) {
       prefix = v;
     });
-    option("--analysis-output", "Analysis output path", [&](const auto& v) {
+    option("--analysis-output", "HDF5 file (default <prefix>-analysis.h5)", [&](const auto& v) {
       options.analysis_output = v;
     });
     parser.parse_args(argc, argv);
@@ -152,9 +146,7 @@ namespace {
       auto base       = path.has_filename() ? path : path.parent_path();
       prefix          = base.replace_extension().string();
     }
-    if (options.analysis_output.empty()) { options.analysis_output = prefix + "-analysis.bp"; }
-    options.summary_output = prefix + "-analysis.json";
-    if (options.whole_system) { options.system_output = prefix + "-whole-system.csv"; }
+    if (options.analysis_output.empty()) { options.analysis_output = prefix + "-analysis.h5"; }
     return options;
   }
 
@@ -187,82 +179,17 @@ namespace {
     bocp::extend_pair_grid(grid, farthest);
   }
 
-  nlohmann::json profile_summary(const bocp::RadialGrid& grid, const bocp::Counts& counts, const std::size_t frames,
-                                 const bocp::Counts& references = {}) {
-    auto values = nlohmann::json::array();
-    for (std::size_t i = 0; i < counts.size(); ++i) {
-      const auto samples = references.empty() ? frames : references[i];
-      if (samples == 0) {
-        values.push_back(nullptr);
-        continue;
-      }
-      const long double a = grid.edges[i], b = grid.edges[i + 1];
-      const long double denominator = static_cast<long double>(samples) * (b - a) * (b * b + b * a + a * a);
-      const auto value              = static_cast<double>(static_cast<long double>(counts[i]) / denominator);
-      if (!bocp::finite_binary64(value)) { throw std::overflow_error("Normalized radial value exceeds float64 range"); }
-      values.push_back(value);
-    }
-    return {{"dr", grid.dr}, {"bin_edges", grid.edges}, {"values", values}};
-  }
-
   void check_output_paths(const Options& options) {
-    std::vector<std::string> paths{options.input};
-    for (const auto* path : {&options.analysis_output, &options.summary_output, &options.system_output}) {
-      if (path->empty()) { continue; }
-      for (const auto& existing : paths) { bocp::require_distinct_paths(*path, existing); }
-      bocp::Output::check_path(*path, options.overwrite, "choose a different --output-prefix or use --overwrite to replace existing outputs");
-      paths.push_back(*path);
-    }
-    bocp::check_trajectory_output(options.analysis_output, options.overwrite);
-    if (std::filesystem::is_directory(options.analysis_output)) {
-      for (const auto& member : std::filesystem::directory_iterator(options.analysis_output)) {
-        if (member.is_regular_file()) { bocp::require_distinct_paths(options.input, member.path()); }
-      }
-    }
-    for (const auto* path : {&options.system_output, &options.summary_output}) {
-      if (!path->empty() && std::filesystem::is_directory(*path)) { throw std::invalid_argument("Expected an output file at " + *path); }
+    bocp::require_distinct_paths(options.input, options.analysis_output);
+    const auto& path = options.analysis_output;
+    if (std::filesystem::exists(path)) {
+      if (!options.overwrite) { throw std::runtime_error(path + " already exists. Choose a different --output-prefix or use --overwrite"); }
+      if (!std::filesystem::is_regular_file(path)) { throw std::invalid_argument("Expected an output file at " + path); }
     }
   }
-
-  struct Outputs {
-    std::optional<bocp::AnalysisWriter> dataset;
-    std::optional<bocp::Output> summary, system;
-
-    void open(const Options& options, const bocp::ProfileGrids& grids) {
-      dataset.emplace(options.analysis_output, options.overwrite, grids, options.spheres, options.whole_system);
-      summary.emplace(options.summary_output, options.overwrite);
-      if (options.whole_system) {
-        system.emplace(options.system_output, options.overwrite);
-        system->write(bocp::sample_columns() + '\n');
-      }
-    }
-
-    void write_summary(const bocp::ProfileGrids& grids, const bocp::ProfileCounts& totals, const std::size_t frames) {
-      if (!summary) { return; }
-      nlohmann::json result = {{"frames", frames}, {"radius", grids.radius}};
-      if (!totals.fp.empty()) { result["f_p"] = profile_summary(grids.fp, totals.fp, frames); }
-      if (!totals.fc.empty()) { result["f_c"] = profile_summary(grids.fc, totals.fc, frames); }
-      if (!totals.cab.empty()) {
-        auto& bulk    = result["g"];
-        bulk          = profile_summary(grids.g, totals.cab, frames, totals.mab);
-        bulk["cab"]   = totals.cab;
-        bulk["mab"]   = totals.mab;
-        bulk["s_max"] = grids.g.edges.back();
-        bulk["mode"]  = grids.mode == bocp::ReferenceMode::core ? "core" : "border";
-        if (grids.mode == bocp::ReferenceMode::core) { bulk["core_radius"] = grids.core_radius; }
-      }
-      summary->write(result.dump(2) + '\n');
-    }
-
-    void close() {
-      if (dataset) { dataset->close(); }
-      if (summary) { summary->close(); }
-      if (system) { system->close(); }
-    }
-  };
 
   // Each batch contains one frame per active rank. The writer receives them
-  // in step order and pools the same integers that go into the BP5 arrays.
+  // in step order and pools the same integers that go into the HDF5 datasets.
   template <class Buffer>
   void to_writer(Buffer& values, const MPI_Datatype type, const int source, const int rank) {    //NOLINT(misc-misplaced-const)
     if (source == 0) { return; }
@@ -308,8 +235,14 @@ namespace {
     if (!full_state) { state.position = bocp::Vectors(reader.particles()); }
     if (grids.fp.bins() != 0U) { find_pair_extent(reader, frames, state.position, grids.fp, rank, ranks); }
     bocp::ProfileCounts counts(grids), totals(grids);
-    Outputs output;
-    if (rank == 0) { output.open(options, grids); }
+    std::optional<bocp::AnalysisWriter> output;
+    if (rank == 0) {
+      auto attributes = reader.attributes();
+      attributes.emplace("first_step", options.first);
+      attributes.emplace("last_step", options.last);
+      attributes.emplace("include_equilibration", static_cast<std::uint8_t>(options.equilibration));
+      output.emplace(options.analysis_output, options.overwrite, attributes, grids, spheres, options.whole_system, frames.size());
+    }
     for (std::size_t batch = 0; batch < frames.size(); batch += ranks) {
       const int active = static_cast<int>(std::min<std::size_t>(frames.size() - batch, ranks));
       if (rank < active) {
@@ -325,13 +258,7 @@ namespace {
         if (rank != 0 && rank != source) { continue; }
         const auto frame = frames[batch + source];
         const auto step  = reader.steps()[frame];
-        if (options.whole_system) {
-          to_writer(values, MPI_DOUBLE, source, rank);
-          if (output.system) {
-            const char* phase = reader.phases()[frame] == 1 ? "production" : "equilibration";
-            output.system->write(bocp::sample_row(phase, step, samples[frame].phase_step, samples[frame].time, values));
-          }
-        }
+        if (options.whole_system) { to_writer(values, MPI_DOUBLE, source, rank); }
         collect_counts(counts.fp, totals.fp, source, rank);
         collect_counts(counts.fc, totals.fc, source, rank);
         collect_counts(counts.cab, totals.cab, source, rank);
@@ -339,15 +266,10 @@ namespace {
         if (!spheres.empty() && reader.phases()[frame] == 1) {
           for (const auto& [name, field] : bocp::sphere_fields) { to_writer(pressures.*field, MPI_DOUBLE, source, rank); }
         }
-        if (output.dataset) {
-          output.dataset->write(step, reader.phases()[frame], counts, pressures, options.whole_system ? &samples[frame] : nullptr, values);
-        }
+        if (output) { output->write(step, reader.phases()[frame], counts, pressures, options.whole_system ? &samples[frame] : nullptr, values); }
       }
     }
-    if (rank == 0) {
-      output.write_summary(grids, totals, frames.size());
-      output.close();
-    }
+    if (output) { output->finish(grids, totals); }
   }
 }    // namespace
 

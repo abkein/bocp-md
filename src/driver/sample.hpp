@@ -13,9 +13,6 @@
 #include <string_view>
 
 namespace bocp {
-  inline constexpr std::array<const char*, 8> observable_names{
-      "temperature",           "kinetic_per_ion", "pair_per_ion", "background_per_ion", "background_self_per_ion",
-      "electrostatic_per_ion", "total_per_ion",   "pressure"};
   inline std::string sample_columns() {
     std::string columns = "phase,step,phase_step,time";
     for (const auto* name : observable_names) {
