@@ -2,15 +2,15 @@
 #include "core.hpp"
 #include "output.hpp"
 #include "schema.hpp"
+
 #include <adios2/common/ADIOSTypes.h>
 #include <adios2/cxx/Engine.h>
 #include <adios2/cxx/IO.h>
-#include <cstddef>
 #include <cstdint>
-
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <variant>
 
 namespace bocp {
   TrajectoryWriter::TrajectoryWriter(const std::string& path, const Attributes& attributes, const bool overwrite, const bool async) :

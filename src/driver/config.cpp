@@ -2,22 +2,24 @@
 #include "build_options.hpp"
 #include "cli.hpp"
 #include "core.hpp"
+#include "dynamics.hpp"
+#include "mpi.hpp"
 
+#include <argparse/argparse.hpp>
 #include <climits>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iostream>
 #include <limits>
+#include <mpi.h>
+#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <string_view>
-
-#include "mpi.hpp"
-#include <argparse/argparse.hpp>
-#include <fstream>
-#include <iostream>
-#include <nlohmann/json.hpp>
 #include <type_traits>
 
 namespace bocp {
@@ -154,7 +156,7 @@ namespace bocp {
         }
         if (j.value("dump_every", Json(nullptr)) == 0) {
           j.erase("dump_every");
-          if (j.value("dump_output", "") == "") { j.erase("dump_output"); }
+          if (j.value("dump_output", "").empty()) { j.erase("dump_output"); }
         }
       }
       return j;

@@ -2,13 +2,14 @@
 
 #include "core.hpp"
 #include "schema.hpp"
+
 #include <adios2/cxx/ADIOS.h>
 #include <adios2/cxx/Engine.h>
 #include <adios2/cxx/IO.h>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
-#include <vector>
 
 namespace bocp {
   class TrajectoryWriter {

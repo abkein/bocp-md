@@ -1,13 +1,9 @@
 #include "core.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
-#include <limits>
 #include <numbers>
 #include <optional>
-#include <stdexcept>
 
 namespace bocp {
   Vec3 Vec3::operator+(const Vec3& b) const noexcept(true) {

@@ -18,6 +18,10 @@ namespace bocp {
     AnalysisWriter(const std::string& path, const bool overwrite, const Attributes& attributes, const ProfileGrids& grids,
                    const std::span<const PressureSphere> spheres, const bool whole_system, const std::size_t frames);
     ~AnalysisWriter();
+    AnalysisWriter(const AnalysisWriter&)            = delete;
+    AnalysisWriter(AnalysisWriter&&)                 = delete;
+    AnalysisWriter& operator=(const AnalysisWriter&) = delete;
+    AnalysisWriter& operator=(AnalysisWriter&&)      = delete;
     void write(const std::uint64_t step, const std::uint8_t phase, const ProfileCounts& counts, const SpherePressures& spheres,
                const FrameSample* sample, const Observables::Values& values);
     void finish(const ProfileGrids& grids, const ProfileCounts& totals);

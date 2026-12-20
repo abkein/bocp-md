@@ -1,5 +1,9 @@
 #pragma once
+
 #include "core.hpp"
+
+#include <cstddef>
+#include <cstdint>
 
 namespace bocp {
   enum class Initialization : std::uint8_t { uniform, bcc };

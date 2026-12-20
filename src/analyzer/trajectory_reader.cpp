@@ -2,18 +2,17 @@
 #include "build_options.hpp"
 #include "core.hpp"
 #include "schema.hpp"
+
 #include <adios2/common/ADIOSTypes.h>
 #include <adios2/cxx/Engine.h>
 #include <adios2/cxx/IO.h>
+#include <algorithm>
+#include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
-
-#include <algorithm>
-#include <climits>
-#include <cmath>
-#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -82,7 +81,7 @@ namespace bocp {
       } else if (type == "string") {
         result.emplace(name, attribute<std::string>(io_, name));
       } else {
-        throw std::runtime_error("Unsupported trajectory attribute type: " + name + " (" + type + ")");
+        throw std::runtime_error("Unsupported trajectory attribute type: " + type);
       }
     }
     result.try_emplace("trajectory_schema", trajectory_schema);

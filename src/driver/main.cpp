@@ -8,14 +8,13 @@
 #include "sample.hpp"
 #include "schema.hpp"
 #include "trajectory_writer.hpp"
-#include <chrono>
-#include <ctime>
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
+#include <ctime>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
@@ -27,6 +26,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <unistd.h>
 
 namespace {
@@ -101,12 +101,12 @@ namespace {
   struct Start {
     std::chrono::system_clock::time_point wall   = std::chrono::system_clock::now();
     std::chrono::steady_clock::time_point steady = std::chrono::steady_clock::now();
-    double seconds() const noexcept(true) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - steady).count(); }
-    std::string timestamp() const {
+    [[nodiscard]] double seconds() const noexcept(true) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - steady).count(); }
+    [[nodiscard]] std::string timestamp() const {
       using namespace std::chrono;
       auto t = system_clock::to_time_t(floor<std::chrono::seconds>(wall));
       std::tm utc{};
-      if (!gmtime_r(&t, &utc)) { throw std::runtime_error("Cannot determine UTC start"); }
+      if (gmtime_r(&t, &utc) == nullptr) { throw std::runtime_error("Cannot determine UTC start"); }
       std::ostringstream out;
       out << std::put_time(&utc, "%Y-%m-%dT%H:%M:%S") << '.' << std::setfill('0') << std::setw(6)
           << duration_cast<microseconds>(wall - floor<std::chrono::seconds>(wall)).count() << 'Z';

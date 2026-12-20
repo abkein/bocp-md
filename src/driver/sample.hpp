@@ -3,7 +3,6 @@
 #include "build_options.hpp"
 #include "core.hpp"
 
-#include <array>
 #include <cstdint>
 #include <iomanip>
 #include <optional>

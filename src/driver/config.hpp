@@ -1,6 +1,5 @@
 #pragma once
 
-#include "core.hpp"
 #include "dynamics.hpp"
 
 #include <cstddef>

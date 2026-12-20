@@ -1,5 +1,6 @@
 #include "dynamics.hpp"
 #include "build_options.hpp"
+#include "core.hpp"
 #include "random.hpp"
 
 #include <algorithm>
@@ -8,7 +9,6 @@
 #include <cstdint>
 #include <limits>
 #include <numbers>
-#include <optional>
 #include <stdexcept>
 
 namespace bocp {

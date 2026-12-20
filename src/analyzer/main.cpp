@@ -1,5 +1,4 @@
 #include "analysis_writer.hpp"
-#include "build_options.hpp"
 #include "cli.hpp"
 #include "core.hpp"
 #include "mpi.hpp"

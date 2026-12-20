@@ -1,5 +1,7 @@
 #pragma once
+
 #include <array>
+#include <exception>
 #include <iostream>
 #include <mpi.h>
 #include <stdexcept>
