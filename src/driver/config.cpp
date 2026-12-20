@@ -28,6 +28,7 @@ namespace bocp {
     // One mapping for CLI names, JSON keys, help, types and parameter round trips.
     template <class Settings, class Visit>
     void fields(Settings& c, const Visit& visit) {
+      visit("--id", "id", c.id, "Run ID (default Unix epoch seconds at startup)");
       visit("--particles", "particles", c.particles, "Requested ion count");
       visit("--gamma", "gamma_target", c.gamma, "Target coupling (T = 1/Gamma)");
       visit("--dt", "dt", c.dt, "Timestep in Coulomb time units");
@@ -76,6 +77,7 @@ namespace bocp {
     }
 
     void validate(Config& c, const std::set<std::string>& seen) {
+      if (seen.contains("--id") && c.id.empty()) { throw std::invalid_argument("--id cannot be empty"); }
       if (!seen.contains("--particles")) { throw std::invalid_argument("--particles is required"); }
       if (!c.benchmark) {
         for (const auto* required : {"--gamma", "--dt", "--equil-steps", "--steps"}) {
@@ -185,9 +187,27 @@ namespace bocp {
       const bool input    = parser.is_used("--metadata") || fs::exists(path);
       auto j              = input ? read_input(path) : Json::object();
       const bool previous = j.value("driver_run", false) || j.contains("bocp_version");
-      for (const auto* key : {"driver_run", "bocp_version", "units", "model", "initialization_rng", "fast_math", "requested_particles",
-                              "bcc_lattice_spacing", "bcc_iterations", "radius", "mpi_ranks", "force_tile_size", "scratch_bytes_per_rank",
-                              "particle_state_bytes_per_rank", "system_pressure_definition", "elapsed_seconds"}) {
+      for (const auto* key : {"driver_run",
+                              "trajectory_schema",
+                              "start",
+                              "equilibration_start",
+                              "production_start",
+                              "production_end",
+                              "bocp_version",
+                              "units",
+                              "model",
+                              "initialization_rng",
+                              "fast_math",
+                              "requested_particles",
+                              "bcc_lattice_spacing",
+                              "bcc_iterations",
+                              "radius",
+                              "mpi_ranks",
+                              "force_tile_size",
+                              "scratch_bytes_per_rank",
+                              "particle_state_bytes_per_rank",
+                              "system_pressure_definition",
+                              "elapsed_seconds"}) {
         j.erase(key);
       }
       std::set<std::string> seen;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core.hpp"
+#include "schema.hpp"
 #include <adios2/cxx/ADIOS.h>
 #include <adios2/cxx/Engine.h>
 #include <adios2/cxx/IO.h>
@@ -22,6 +23,7 @@ namespace bocp {
     [[nodiscard]] double radius() const noexcept(true) { return radius_; }
     [[nodiscard]] const auto& steps() const noexcept(true) { return steps_; }
     [[nodiscard]] const auto& phases() const noexcept(true) { return phases_; }
+    Attributes attributes();
     // Intervals use adjacent dumps in the full trajectory, independently of frame selection.
     std::vector<FrameSample> sample_intervals();
     void read(const std::size_t frame, Vectors& positions, Vectors* velocities, Vectors* forces);

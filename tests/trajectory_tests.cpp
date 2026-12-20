@@ -41,7 +41,13 @@ namespace {
     for (std::size_t i = 0; i < x.size(); ++i) { state.velocity.set(i, {.y = static_cast<double>(i)}); }
     bocp::ForceCalculator forces(8, MPI_COMM_SELF, 1);
     forces.evaluate(state, false);
-    bocp::TrajectoryWriter writer(path, 8, 2, 0.1, true);
+    bocp::TrajectoryWriter writer(path,
+                                  {{"bocp_trajectory_version", std::uint32_t{1}},
+                                   {"units", "m=q=r_s=1; time=tau_0"},
+                                   {"particles", std::uint64_t{8}},
+                                   {"radius", 2.0},
+                                   {"dt", 0.1}},
+                                  true);
     writer.write(state, 0, 0, true, 0, 0);
     state.position.set(7, {});
     forces.evaluate(state, false);
@@ -117,6 +123,9 @@ namespace {
       if (step == 0) {
         check(io.InquireAttribute<std::string>("units") && io.InquireAttribute<std::uint64_t>("particles").Data().at(0) == n,
               "Missing trajectory metadata");
+        check(io.InquireAttribute<std::uint32_t>("trajectory_schema").Data().at(0) == 1, "Bad trajectory schema");
+        check(io.InquireAttribute<std::uint64_t>("seed").Data().at(0) == seed, "Wrong seed");
+        check(!io.InquireAttribute<std::string>("id").Data().at(0).empty(), "Missing run ID");
         close(io.InquireAttribute<double>("dt").Data().at(0), dt);
         close(io.InquireAttribute<double>("radius").Data().at(0), 2);
       }
@@ -142,6 +151,12 @@ namespace {
       compare("position", state.position);
       compare("velocity", state.velocity);
       compare("force", state.force);
+      if (step == equil + production) {
+        const double eq    = io.InquireAttribute<double>("equilibration_start").Data().at(0);
+        const double begin = io.InquireAttribute<double>("production_start").Data().at(0);
+        const double end   = io.InquireAttribute<double>("production_end").Data().at(0);
+        check(eq >= 0 && eq <= begin && begin <= end, "Invalid run timing");
+      }
       reader.EndStep();
       bocp::Sum virial;
       for (std::size_t i = 0; i < n; ++i) {

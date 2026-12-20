@@ -6,7 +6,10 @@
 #include "mpi.hpp"
 #include "output.hpp"
 #include "sample.hpp"
+#include "schema.hpp"
 #include "trajectory_writer.hpp"
+#include <chrono>
+#include <ctime>
 
 #include <array>
 #include <cmath>
@@ -77,7 +80,41 @@ namespace {
     return out;
   }
 
-  int run(const int argc, char** argv, const int rank, const int ranks) {
+  bocp::Attributes attributes(const nlohmann::json& record) {
+    bocp::Attributes result;
+    for (const auto& [name, value] : record.items()) {
+      if (name == "trajectory_schema") {
+        result.emplace(name, bocp::trajectory_schema);
+      } else if (value.is_boolean()) {
+        result.emplace(name, static_cast<std::uint8_t>(value.get<bool>()));
+      } else if (value.is_number_integer()) {
+        result.emplace(name, value.get<std::uint64_t>());
+      } else if (value.is_number_float()) {
+        result.emplace(name, value.get<double>());
+      } else {
+        result.emplace(name, value.get<std::string>());
+      }
+    }
+    return result;
+  }
+
+  struct Start {
+    std::chrono::system_clock::time_point wall   = std::chrono::system_clock::now();
+    std::chrono::steady_clock::time_point steady = std::chrono::steady_clock::now();
+    double seconds() const noexcept(true) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - steady).count(); }
+    std::string timestamp() const {
+      using namespace std::chrono;
+      auto t = system_clock::to_time_t(floor<std::chrono::seconds>(wall));
+      std::tm utc{};
+      if (!gmtime_r(&t, &utc)) { throw std::runtime_error("Cannot determine UTC start"); }
+      std::ostringstream out;
+      out << std::put_time(&utc, "%Y-%m-%dT%H:%M:%S") << '.' << std::setfill('0') << std::setw(6)
+          << duration_cast<microseconds>(wall - floor<std::chrono::seconds>(wall)).count() << 'Z';
+      return out.str();
+    }
+  };
+
+  int run(const int argc, char** argv, const int rank, const int ranks, const Start& started) {
     auto config = bocp::parse_config(argc, argv, rank);
     if (config.help) { return 0; }
     omp_set_dynamic(0);
@@ -88,6 +125,7 @@ namespace {
     bocp::mpi_check(MPI_Allreduce(&threads, &max_threads, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD), "MPI_Allreduce(thread count)");
     if (min_threads != max_threads) { throw std::runtime_error("Use the same OpenMP thread count on every rank"); }
     // Open output before allocating large state or starting expensive work.
+    nlohmann::json run_metadata;
     std::unique_ptr<Output> output;
     std::unique_ptr<bocp::TrajectoryWriter> trajectory;
     if (rank == 0) {
@@ -95,10 +133,13 @@ namespace {
       Output::check_path(config.output, config.overwrite);
       Output::check_path(config.metadata_output, config.overwrite || config.in_place);
       if (config.dump_every != 0U) { bocp::check_trajectory_output(config.dump_output, config.overwrite); }
-      output                = std::make_unique<Output>(config.output, config.overwrite);
-      auto initial          = bocp::parameters(config);
-      initial["driver_run"] = true;
-      save_metadata(config, initial, true);
+      output = std::make_unique<Output>(config.output, config.overwrite);
+      if (config.id.empty()) {
+        config.id = std::to_string(std::chrono::duration_cast<std::chrono::seconds>(started.wall.time_since_epoch()).count());
+      }
+      run_metadata = bocp::parameters(config);
+      run_metadata.update({{"driver_run", true}, {"trajectory_schema", bocp::trajectory_schema}, {"start", started.timestamp()}});
+      save_metadata(config, run_metadata, true);
     }
     bocp::mpi_check(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(start)");
     const double start = MPI_Wtime();
@@ -120,12 +161,10 @@ namespace {
     bocp::mpi_check(MPI_Bcast(state.velocity.data().data(), static_cast<int>(3 * config.particles), MPI_DOUBLE, 0, MPI_COMM_WORLD),
                     "MPI_Bcast(velocities)");
     bocp::ForceCalculator forces(config.particles, MPI_COMM_WORLD, threads);
-    nlohmann::json run_metadata;
     if (rank == 0) {
-      run_metadata = metadata(config, requested_particles, initialization[1], ranks, threads, forces.scratch_bytes());
+      run_metadata.update(metadata(config, requested_particles, initialization[1], ranks, threads, forces.scratch_bytes()));
       if (config.dump_every != 0U) {
-        trajectory =
-            std::make_unique<bocp::TrajectoryWriter>(config.dump_output, config.particles, radius, config.dt, config.overwrite, config.dump_async);
+        trajectory = std::make_unique<bocp::TrajectoryWriter>(config.dump_output, attributes(run_metadata), config.overwrite, config.dump_async);
       }
       save_metadata(config, run_metadata, false);
       if (config.initialization.method == bocp::Initialization::bcc) {
@@ -165,12 +204,22 @@ namespace {
           output->write(bocp::sample_row(phase, step, phase_step, static_cast<double>(step) * config.dt, values, elapsed));
         }
       };
+      const auto mark = [&](const char* name, const double seconds) {
+        run_metadata[name] = seconds;
+        if (trajectory) { trajectory->mark(name, seconds); }
+      };
       bocp::Sum cumulative_impulse;
       std::uint64_t step = 0;
       for (int phase = 0; phase < 2; ++phase) {
         const bool equilibrating = phase == 0;
         const auto length        = equilibrating ? config.equil_steps : config.steps;
         if (equilibrating && length == 0) { continue; }
+        if (rank == 0) {
+          const double seconds = started.seconds();
+          if (equilibrating || config.equil_steps == 0) { mark("equilibration_start", seconds); }
+          if (!equilibrating) { mark("production_start", seconds); }
+          save_metadata(config, run_metadata, false);
+        }
         const char* name      = equilibrating ? "equilibration" : "production";
         const bool dump_phase = trajectory && (!equilibrating || config.dump_equilibration);
         const auto dump       = [&](const std::uint64_t phase_step) {
@@ -194,6 +243,7 @@ namespace {
             if (!bocp::finite_state(state)) { throw std::runtime_error("Nonfinite integrated state; reduce timestep"); }
           }
           ++step;
+          if (rank == 0 && !equilibrating && local_step == length) { mark("production_end", started.seconds()); }
           // The next phase writes the shared boundary as production step zero.
           if (dump_phase && (local_step == length ? !equilibrating : local_step % config.dump_every == 0)) { dump(local_step); }
           if (sampled) {
@@ -222,5 +272,8 @@ namespace {
 }    // namespace
 
 int main(int argc, char** argv) {
-  return bocp::mpi_main(argc, argv, "bocp", run);
+  const Start started;
+  return bocp::mpi_main(argc, argv, "bocp", [&](const int count, char** args, const int rank, const int ranks) {
+    return run(count, args, rank, ranks, started);
+  });
 }

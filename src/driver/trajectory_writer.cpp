@@ -13,22 +13,24 @@
 #include <string>
 
 namespace bocp {
-  TrajectoryWriter::TrajectoryWriter(const std::string& path, const std::size_t particles, const double radius, const double dt, const bool overwrite,
-                                     const bool async) : io_(adios_.DeclareIO("trajectory")), particles_(particles) {
+  TrajectoryWriter::TrajectoryWriter(const std::string& path, const Attributes& attributes, const bool overwrite, const bool async) :
+      io_(adios_.DeclareIO("trajectory")), particles_(std::get<std::uint64_t>(attributes.at("particles"))) {
     io_.SetEngine("BP5");
     if (async) { io_.SetParameter("AsyncWrite", "true"); }
-    io_.DefineAttribute("bocp_trajectory_version", trajectory_schema);
-    io_.DefineAttribute<std::string>("units", "m=q=r_s=1; time=tau_0");
-    io_.DefineAttribute("particles", static_cast<std::uint64_t>(particles));
-    io_.DefineAttribute("radius", radius);
-    io_.DefineAttribute("dt", dt);
+    for (const auto& [key, value] : attributes) {
+      std::visit(
+          [&](const auto& scalar) {
+            io_.DefineAttribute(key, scalar);
+          },
+          value);
+    }
     io_.DefineVariable<std::uint64_t>("step");
     io_.DefineVariable<std::uint64_t>("phase_step");
     io_.DefineVariable<std::uint8_t>("phase");
     io_.DefineVariable<double>("time");
     io_.DefineVariable<double>("cumulative_wall_impulse");
     for (const auto* name : {"position", "velocity", "force"}) {
-      io_.DefineVariable<double>(name, {3, particles}, {0, 0}, {3, particles}, adios2::ConstantDims);
+      io_.DefineVariable<double>(name, {3, particles_}, {0, 0}, {3, particles_}, adios2::ConstantDims);
     }
     // Reserve a new dataset immediately before ADIOS opens it. Initialization
     // may have taken substantial time since the initial output preflight.
@@ -42,6 +44,9 @@ namespace bocp {
       throw std::invalid_argument("Trajectory particle count changed");
     }
     engine_.BeginStep();
+    // BP5 persists newly defined attributes at EndStep. Do not append a timing-only frame.
+    for (const auto& [name, value] : pending_) { io_.DefineAttribute(name, value); }
+    pending_.clear();
     engine_.Put("step", step);
     engine_.Put("phase_step", phase_step);
     engine_.Put("phase", static_cast<std::uint8_t>(production));

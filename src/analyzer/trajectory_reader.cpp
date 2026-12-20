@@ -43,10 +43,14 @@ namespace bocp {
 
   TrajectoryReader::TrajectoryReader(const std::string& path) : io_(adios_.DeclareIO("trajectory")) {
     io_.SetEngine("BP5");
-    engine_ = io_.Open(path, adios2::Mode::ReadRandomAccess);
-    if (attribute<std::uint32_t>(io_, "bocp_trajectory_version") != trajectory_schema) {
-      throw std::runtime_error("Unsupported BOCP trajectory version");
+    engine_        = io_.Open(path, adios2::Mode::ReadRandomAccess);
+    bool versioned = false;
+    for (const auto* name : {"trajectory_schema", "bocp_trajectory_version"}) {
+      if (io_.AttributeType(name).empty()) { continue; }
+      if (attribute<std::uint32_t>(io_, name) != trajectory_schema) { throw std::runtime_error("Unsupported BOCP trajectory schema"); }
+      versioned = true;
     }
+    if (!versioned) { throw std::runtime_error("Missing BOCP trajectory schema"); }
     const auto particles = attribute<std::uint64_t>(io_, "particles");
     radius_              = attribute<double>(io_, "radius");
     if (particles == 0 || particles > INT_MAX / 3 || !finite_binary64(radius_) || !(radius_ > 0) || (engine_.Steps() == 0U)
@@ -61,6 +65,28 @@ namespace bocp {
         })) {
       throw std::runtime_error("Invalid steps or phase codes in BOCP trajectory");
     }
+  }
+
+  Attributes TrajectoryReader::attributes() {
+    Attributes result;
+    for (const auto& [name, info] : io_.AvailableAttributes()) {
+      const auto& type = info.at("Type");
+      if (type == "uint64_t") {
+        result.emplace(name, attribute<std::uint64_t>(io_, name));
+      } else if (type == "uint32_t") {
+        result.emplace(name, attribute<std::uint32_t>(io_, name));
+      } else if (type == "uint8_t") {
+        result.emplace(name, attribute<std::uint8_t>(io_, name));
+      } else if (type == "double") {
+        result.emplace(name, attribute<double>(io_, name));
+      } else if (type == "string") {
+        result.emplace(name, attribute<std::string>(io_, name));
+      } else {
+        throw std::runtime_error("Unsupported trajectory attribute type: " + name + " (" + type + ")");
+      }
+    }
+    result.try_emplace("trajectory_schema", trajectory_schema);
+    return result;
   }
 
   std::vector<FrameSample> TrajectoryReader::sample_intervals() {

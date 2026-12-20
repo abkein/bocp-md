@@ -3,6 +3,7 @@
 import argparse
 import json
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 
@@ -35,21 +36,26 @@ def main():
     run()
     record = json.loads(metadata.read_text())
     assert record["driver_run"] is True and record["mpi_ranks"] == 2
+    assert record["trajectory_schema"] == 1
+    assert record["id"] == str(int(datetime.fromisoformat(record["start"].replace("Z", "+00:00")).timestamp()))
+    assert 0 <= record["equilibration_start"] == record["production_start"] <= record["production_end"]
     assert record.items() >= base.items()
     csv.unlink()
     assert "--overwrite" in run(ok=False).stderr
     assert json.loads(metadata.read_text()) == record and not csv.exists()
-    run("--gamma", "8", "--overwrite")
+    run("--gamma", "8", "--id", "from-cli", "--overwrite")
+    assert json.loads(metadata.read_text())["id"] == "from-cli"
     assert json.loads(metadata.read_text())["gamma_target"] == 8
 
     source = directory / "parameters.json"
-    source.write_text(json.dumps(dict(base, driver_run=False)))
+    source.write_text(json.dumps(dict(base, driver_run=False, id="from-json")))
     before = source.read_bytes()
     target = directory / "other.csv"
     target.unlink(missing_ok=True)
     target.with_suffix(".json").unlink(missing_ok=True)
     run("--metadata", source.name, "--output", target.name, "--steps", "2")
     assert source.read_bytes() == before
+    assert json.loads(target.with_suffix(".json").read_text())["id"] == "from-json"
     assert json.loads(target.with_suffix(".json").read_text())["production_steps"] == 2
     run("--metadata", "missing.json", ok=False)
     run("--metadata", source.name, "--output", source.name, "--overwrite", ok=False)
@@ -58,6 +64,8 @@ def main():
     csv.unlink()
     for change in [
         dict(driver_run=1),
+        dict(id=45),
+        dict(id=""),
         dict(particles=-2),
         dict(seed=2**64),
         dict(dt="1"),
