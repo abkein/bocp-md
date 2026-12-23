@@ -1,6 +1,7 @@
 #include "analysis_writer.hpp"
 #include "cli.hpp"
 #include "core.hpp"
+#include "ik.hpp"
 #include "mpi.hpp"
 #include "pressure.hpp"
 #include "radial.hpp"
@@ -24,8 +25,9 @@ namespace {
   struct Options {
     std::string input, analysis_output;
     std::optional<double> fp_dr, fc_dr, g_dr, smax, core_radius;
-    std::size_t fc_bins{}, spheres{};
-    bocp::ReferenceMode mode = bocp::ReferenceMode::border;
+    std::size_t fc_bins{}, spheres{}, ik_shells{};
+    bocp::IKAlgorithm ik_algorithm = bocp::IKAlgorithm::direct;
+    bocp::ReferenceMode mode       = bocp::ReferenceMode::border;
     std::uint64_t first{}, last = std::numeric_limits<std::uint64_t>::max();
     bool whole_system{}, equilibration{}, overwrite{};
     [[nodiscard]] bool profiles() const noexcept(true) { return fp_dr || fc_dr || (fc_bins != 0U) || g_dr; }
@@ -50,7 +52,7 @@ namespace {
     parser.add_argument("RUN.bp").nargs(argparse::nargs_pattern::optional).help("Input trajectory");
     parser.add_argument("--overwrite").flag().help("Replace existing analysis outputs");
     parser.add_argument("--whole-system").flag().help("Whole-system observables at dump steps");
-    parser.add_argument("--include-equilibration").flag().help("Include saved equilibration in profiles and whole-system data");
+    parser.add_argument("--include-equilibration").flag().help("Include saved equilibration in profiles, IK shells and whole-system data");
     for (const auto* name : {"--radial-output", "--radial-counts", "--pressure-output"}) {
       parser.add_argument(name).hidden().action([name](const std::string&) {
         throw std::invalid_argument(std::string(name) + " was replaced. Use --analysis-output PATH.");
@@ -94,6 +96,16 @@ namespace {
         throw std::invalid_argument("--g-mode must be border or core");
       }
     });
+    option("--ik-shells", "Number of Irving-Kirkwood pressure shells, from center to wall", [&](const auto& v) {
+      options.ik_shells = shell_count(v, "--ik-shells");
+    });
+    option("--ik-algorithm", "Shell integration: direct (default) or accelerated", [&](const auto& v) {
+      if (v == "accelerated") {
+        options.ik_algorithm = bocp::IKAlgorithm::accelerated;
+      } else if (v != "direct") {
+        throw std::invalid_argument("--ik-algorithm must be direct or accelerated");
+      }
+    });
     option("--pressure-spheres", "Number of production pressure spheres", [&](const auto& v) {
       options.spheres = shell_count(v, "--pressure-spheres");
     });
@@ -133,12 +145,13 @@ namespace {
     }
     if (options.mode == bocp::ReferenceMode::core && !options.smax) { throw std::invalid_argument("Core mode requires --g-smax"); }
     if (options.mode == bocp::ReferenceMode::border && options.core_radius) { throw std::invalid_argument("--g-core-radius requires --g-mode core"); }
-    if ((options.spheres == 0U) && !options.profiles() && !options.whole_system) {
-      throw std::invalid_argument("Request --whole-system, a radial profile or --pressure-spheres");
+    if (parser.is_used("--ik-algorithm") && options.ik_shells == 0U) { throw std::invalid_argument("--ik-algorithm requires --ik-shells"); }
+    if ((options.spheres == 0U) && options.ik_shells == 0U && !options.profiles() && !options.whole_system) {
+      throw std::invalid_argument("Request --whole-system, a radial profile, --ik-shells or --pressure-spheres");
     }
     if (options.first > options.last) { throw std::invalid_argument("Reversed global step bounds"); }
-    if (!options.profiles() && !options.whole_system && options.equilibration) {
-      throw std::invalid_argument("--include-equilibration requires --whole-system or a radial profile");
+    if (!options.profiles() && !options.whole_system && options.ik_shells == 0U && options.equilibration) {
+      throw std::invalid_argument("--include-equilibration requires --whole-system, --ik-shells or a radial profile");
     }
     if (prefix.empty()) {
       const auto path = std::filesystem::path(options.input).lexically_normal();
@@ -227,11 +240,16 @@ namespace {
     if (rank == 0) { check_output_paths(options); }
     const auto spheres = bocp::make_pressure_spheres(reader.radius(), options.spheres);
     bocp::SpherePressures pressures(spheres.size());
+    const bocp::IKGrid ik_grid(reader.radius(), options.ik_shells, options.ik_algorithm);
+    bocp::IKPressures ik(options.ik_shells);
     const auto samples = options.whole_system ? reader.sample_intervals() : std::vector<bocp::FrameSample>{};
     bocp::Observables::Values values{};
     const bool full_state = options.whole_system || options.spheres != 0U;
     bocp::State state(full_state ? reader.particles() : 0);
-    if (!full_state) { state.position = bocp::Vectors(reader.particles()); }
+    if (!full_state) {
+      state.position = bocp::Vectors(reader.particles());
+      if (options.ik_shells != 0U) { state.velocity = bocp::Vectors(reader.particles()); }
+    }
     if (grids.fp.bins() != 0U) { find_pair_extent(reader, frames, state.position, grids.fp, rank, ranks); }
     bocp::ProfileCounts counts(grids), totals(grids);
     std::optional<bocp::AnalysisWriter> output;
@@ -240,17 +258,19 @@ namespace {
       attributes.emplace("first_step", options.first);
       attributes.emplace("last_step", options.last);
       attributes.emplace("include_equilibration", static_cast<std::uint8_t>(options.equilibration));
-      output.emplace(options.analysis_output, options.overwrite, attributes, grids, spheres, options.whole_system, frames.size());
+      output.emplace(options.analysis_output, options.overwrite, attributes, grids, spheres, ik_grid, options.whole_system, frames.size());
     }
     for (std::size_t batch = 0; batch < frames.size(); batch += ranks) {
       const int active = static_cast<int>(std::min<std::size_t>(frames.size() - batch, ranks));
       if (rank < active) {
-        const auto frame       = frames[batch + rank];
-        const bool pressure    = (options.spheres != 0U) && reader.phases()[frame] == 1;
-        const bool read_fields = options.whole_system || pressure;
-        reader.read(frame, state.position, read_fields ? &state.velocity : nullptr, read_fields ? &state.force : nullptr);
+        const auto frame         = frames[batch + rank];
+        const bool pressure      = (options.spheres != 0U) && reader.phases()[frame] == 1;
+        const bool read_force    = options.whole_system || pressure;
+        const bool read_velocity = read_force || options.ik_shells != 0U;
+        reader.read(frame, state.position, read_velocity ? &state.velocity : nullptr, read_force ? &state.force : nullptr);
         if (options.whole_system) { values = bocp::observe(state, std::nullopt, samples[frame].wall_virial).values(); }
         if (options.profiles()) { counts = bocp::count_profiles(state.position, grids); }
+        if (options.ik_shells != 0U) { ik = bocp::ik_pressures(state.position, state.velocity, ik_grid); }
         if (pressure) { pressures = bocp::sphere_pressures(state, spheres); }
       }
       for (int source = 0; source < active; ++source) {
@@ -265,7 +285,10 @@ namespace {
         if (!spheres.empty() && reader.phases()[frame] == 1) {
           for (const auto& [name, field] : bocp::sphere_fields) { to_writer(pressures.*field, MPI_DOUBLE, source, rank); }
         }
-        if (output) { output->write(step, reader.phases()[frame], counts, pressures, options.whole_system ? &samples[frame] : nullptr, values); }
+        if (options.ik_shells != 0U) {
+          for (const auto& [name, field] : bocp::ik_fields) { to_writer(ik.*field, MPI_DOUBLE, source, rank); }
+        }
+        if (output) { output->write(step, reader.phases()[frame], counts, pressures, ik, options.whole_system ? &samples[frame] : nullptr, values); }
       }
     }
     if (output) { output->finish(grids, totals); }

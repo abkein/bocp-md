@@ -10,6 +10,7 @@ from itertools import pairwise
 from pathlib import Path
 
 import h5py
+import numpy as np
 
 SIMULATION_FIELDS = [
     "phase",
@@ -140,7 +141,8 @@ def main():
                 )
 
     assert "--particles" in invoke(["--help"], ranks=2).stdout
-    assert invoke(["--help"], ranks=2, binary=args.analyzer).stdout.count("Usage:") == 1
+    analyzer_help = invoke(["--help"], ranks=2, binary=args.analyzer).stdout
+    assert analyzer_help.count("Usage:") == 1 and "--ik-shells" in analyzer_help and "--ik-algorithm" in analyzer_help
     base = [
         "--particles",
         "521",
@@ -697,6 +699,59 @@ def main():
                 assert all(math.isnan(value) == (row["phase"] == 0) for value in values)
     with h5py.File(profile_path(output, "analysis.h5")) as f:
         assert (f.attrs["first_step"], f.attrs["last_step"], f.attrs["include_equilibration"]) == (2, 7, 1)
+        assert "ik" not in f
+
+    # Compare the same mixed phase window with one and three MPI ranks. The
+    # shell trace integrates to the pair virial and twice the kinetic energy.
+    mixed = args.work_dir / "ik.h5"
+    ik_flags = ["--ik-shells", "32", "--include-equilibration", "--first-step", "2", "--last-step", "7", "--overwrite"]
+    analyze(
+        output,
+        *ik_flags,
+        "--analysis-output",
+        str(mixed),
+        "--whole-system",
+        "--pressure-spheres",
+        "2",
+        "--fc-bins",
+        "32",
+        "--fp-dr",
+        "0.3",
+        "--g-dr",
+        "0.1",
+    )
+    with h5py.File(mixed) as f:
+        assert set(f) == {"step", "phase", "whole_system", "spheres", "f_c", "f_p", "g", "ik"}
+        assert f["step"][:].tolist() == [2, 4, 5, 7] and f["phase"][:].tolist() == [0, 0, 1, 1]
+        ik = f["ik"]
+        assert ik.attrs["algorithm"] == "direct" and "chebyshev_terms" not in ik.attrs
+        assert ik.attrs["dr"] == f.attrs["radius"] / 32
+        edges = ik["bin_edges"][:]
+        volumes = ik["shell_volumes"][:]
+        np.testing.assert_array_equal(edges, f["f_c/bin_edges"][:])
+        np.testing.assert_allclose(volumes, 4 * math.pi / 3 * np.diff(edges**3), rtol=1e-13)
+        direct = {}
+        for axis in ("rr", "tt"):
+            for name in ("kinetic_", "pair_", "pressure_"):
+                field = ik[name + axis]
+                assert field.shape == (4, 32) and field.dtype == "float64"
+                direct[name + axis] = field[:]
+                assert np.all(np.isfinite(field[:])) and np.all(field[:] >= 0)
+            np.testing.assert_array_equal(
+                direct["pressure_" + axis], direct["kinetic_" + axis] + direct["pair_" + axis]
+            )
+        for name, factor in (("kinetic", 2), ("pair", 1)):
+            total = (direct[name + "_rr"] + 2 * direct[name + "_tt"]) @ volumes
+            np.testing.assert_allclose(
+                total, factor * f.attrs["particles"] * f["whole_system/" + name + "_per_ion"][:], rtol=2e-12
+            )
+
+    analyze(output, *ik_flags, "--analysis-output", str(mixed), "--ik-algorithm", "accelerated", ranks=3)
+    with h5py.File(mixed) as f:
+        assert set(f) == {"step", "phase", "ik"}
+        assert f["ik"].attrs["algorithm"] == "accelerated" and f["ik"].attrs["chebyshev_terms"] == 16
+        for key, expected in direct.items():
+            np.testing.assert_allclose(f["ik/" + key][:], expected, rtol=1e-10, atol=2e-12)
 
     for mode in ("unsupported", "conflict"):
         invalid_bp = args.work_dir / (mode + ".bp")
@@ -848,6 +903,10 @@ def main():
 
     for options in [
         ["--fp-dr", "0.5"],  # existing outputs
+        ["--ik-shells", "0", "--overwrite"],
+        ["--ik-shells", "-1", "--overwrite"],
+        ["--ik-shells", "4", "--ik-algorithm", "unknown", "--overwrite"],
+        ["--whole-system", "--ik-algorithm", "direct", "--overwrite"],
         ["--fp-dr", "0.5", "--fp-dr", "0.1", "--overwrite"],
         ["--radial-dr", "0.5", "--first-step", "999", "--overwrite"],
         ["--fc-dr", "pressure"],

@@ -43,7 +43,7 @@ namespace bocp {
 
   class Sum {
    public:
-    void add(const double value);
+    void add(const double value) noexcept(true);
     [[nodiscard]] double value() const noexcept(true) { return sum + correction; }
 
    private:

@@ -1,6 +1,7 @@
 #include "analysis_writer.hpp"
 #include "build_options.hpp"
 #include "core.hpp"
+#include "ik.hpp"
 #include "pressure.hpp"
 #include "radial.hpp"
 #include "schema.hpp"
@@ -141,7 +142,7 @@ namespace bocp {
   AnalysisWriter::~AnalysisWriter() = default;
 
   AnalysisWriter::AnalysisWriter(const std::string& path, const bool overwrite, const Attributes& attributes, const ProfileGrids& grids,
-                                 const std::span<const PressureSphere> spheres, const bool whole_system, const std::size_t frames) :
+                                 const std::span<const PressureSphere> spheres, const IKGrid& ik, const bool whole_system, const std::size_t frames) :
       file_(std::make_unique<File>(path, overwrite, frames)) {
     auto& file = *file_;
     attribute(file.handle.get(), "analysis_schema", analysis_schema);
@@ -169,6 +170,14 @@ namespace bocp {
       vector_dataset(g.get(), "bin_edges", grid.edges);
       return g;
     };
+    if (ik.radial.bins() != 0U) {
+      const auto g           = profile("ik", ik.radial);
+      const bool accelerated = ik.algorithm == IKAlgorithm::accelerated;
+      attribute(g.get(), "algorithm", std::string(accelerated ? "accelerated" : "direct"));
+      if (accelerated) { attribute(g.get(), "chebyshev_terms", static_cast<std::uint32_t>(ik_terms)); }
+      vector_dataset(g.get(), "shell_volumes", ik.volumes);
+      for (const auto& [name, field] : ik_fields) { file.define(std::string("ik/") + name, H5T_NATIVE_DOUBLE, ik.radial.bins()); }
+    }
     if (grids.fp.bins() != 0U) {
       profile("f_p", grids.fp);
       file.define("f_p/counts", H5T_NATIVE_UINT64, grids.fp.bins());
@@ -189,7 +198,7 @@ namespace bocp {
   }
 
   void AnalysisWriter::write(const std::uint64_t step, const std::uint8_t phase, const ProfileCounts& counts, const SpherePressures& spheres,
-                             const FrameSample* sample, const Observables::Values& values) {
+                             const IKPressures& ik, const FrameSample* sample, const Observables::Values& values) {
     auto& file = *file_;
     file.write("step", &step);
     file.write("phase", &phase);
@@ -198,6 +207,9 @@ namespace bocp {
     if (!counts.cab.empty()) {
       file.write("g/cab", counts.cab.data());
       file.write("g/mab", counts.mab.data());
+    }
+    if (!ik.pressure_rr.empty()) {
+      for (const auto& [name, field] : ik_fields) { file.write(std::string("ik/") + name, (ik.*field).data()); }
     }
     if (!spheres.pressure.empty()) {
       for (const auto& [name, field] : sphere_fields) {

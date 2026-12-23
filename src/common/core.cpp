@@ -32,7 +32,7 @@ namespace bocp {
     z()[i] = v.z;
   }
 
-  void Sum::add(const double val) {
+  void Sum::add(const double val) noexcept(true) {
     const double next  = sum + val;
     correction        += std::abs(sum) >= std::abs(val) ? (sum - next) + val : (val - next) + sum;
     sum                = next;

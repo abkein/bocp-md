@@ -33,7 +33,7 @@ if(BOCP_PGO_MODE STREQUAL "generate")
   # Sequential single-rank runs accumulate feedback in one directory. The two
   # OpenMP workers update shared counters atomically.
   set(train "${CMAKE_COMMAND}" -E env OMP_NUM_THREADS=2 OMP_DYNAMIC=false OMP_PROC_BIND=false
-      "${MPIEXEC_EXECUTABLE}" ${MPIEXEC_NUMPROC_FLAG} 1 ${MPIEXEC_PREFLAGS})
+      "${MPIEXEC_EXECUTABLE}" ${MPIEXEC_NUMPROC_FLAG} 4 ${MPIEXEC_PREFLAGS})
   set(driver ${train} $<TARGET_FILE:bocp> ${MPIEXEC_POSTFLAGS})
   set(analyzer ${train} $<TARGET_FILE:bocp-analyze> ${MPIEXEC_POSTFLAGS})
   set(training_dir "${CMAKE_CURRENT_BINARY_DIR}/pgo-training")
@@ -43,14 +43,16 @@ if(BOCP_PGO_MODE STREQUAL "generate")
     COMMAND ${driver} --particles 4096 --gamma 9 --init uniform --seed 371091
       --benchmark --benchmark-repeats 3 --output force.csv --overwrite
     COMMAND ${driver} --particles 3072 --gamma 8 --init uniform --seed 371103 --dt .004
-      --equil-steps 3 --steps 7 --sample-every 3 --dump-every 2 --output sparse.csv --overwrite
+        --equil-steps 10 --steps 20 --sample-every 3 --dump-every 2 --output sparse.csv --overwrite
     COMMAND ${driver} --particles 2048 --gamma 21 --init uniform --seed 371137 --dt .002
-      --equil-steps 2 --steps 5 --sample-every 1 --dump-every 1 --output dense.csv --overwrite
+      --equil-steps 20 --steps 40 --sample-every 1 --dump-every 1 --output dense.csv --overwrite
     COMMAND ${analyzer} sparse.bp --pressure-spheres 1 --output-prefix outer --overwrite
     COMMAND ${analyzer} sparse.bp --pressure-spheres 220 --output-prefix p220 --overwrite
     COMMAND ${analyzer} dense.bp --pressure-spheres 880 --output-prefix p880 --overwrite
     COMMAND ${analyzer} sparse.bp --whole-system --pressure-spheres 29 --fc-bins 29 --fp-dr .25
       --g-dr .25 --g-smax 2 --g-mode core --g-core-radius 8 --output-prefix mixed --overwrite
+    COMMAND ${analyzer} dense.bp --ik-shells 4 --last-step 2 --output-prefix ik-direct --overwrite
+    COMMAND ${analyzer} dense.bp --ik-shells 64 --ik-algorithm accelerated --last-step 2 --output-prefix ik-accelerated --overwrite
     WORKING_DIRECTORY "${training_dir}"
     DEPENDS bocp bocp-analyze VERBATIM USES_TERMINAL)
 endif()

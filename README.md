@@ -75,8 +75,9 @@ nix build .#bocp-pgo   # GCC Release build with profile-guided optimization
 ```
 
 The PGO package trains on generated data during the build. It runs a force benchmark, sparse and dense MD, three
-pressure grids, and a combined pressure and radial analysis. Seven sequential launches use one MPI rank and two OpenMP
-threads. GCC collects counters with atomic updates and uses them in the final build. For a Nix overlay or a direct
+pressure grids, a combined pressure and radial analysis, and both Irving–Kirkwood algorithms. Nine sequential
+launches use one MPI rank and two OpenMP threads. GCC collects counters with atomic updates and uses them in the
+final build. For a Nix overlay or a direct
 `callPackage` consumer, select the same package with `bocp.override { enablePgo = true; }`.
 
 The optional Nix argument `arch` sets `NIX_CFLAGS_COMPILE=-march=<arch>` for the whole build. For Fisher's EPYC 7301,
@@ -322,8 +323,9 @@ the total outward normal momentum delivered to the wall since the start of the r
 frames to obtain the impulse over their interval.
 
 The analyzer reads production frames by default. Use inclusive `--first-step` and `--last-step` bounds to select a
-window in global MD steps. `--include-equilibration` includes saved equilibration frames in whole-system observables
-and radial profiles. MPI ranks process different frames and write results in increasing step order.
+window in global MD steps. `--include-equilibration` includes saved equilibration frames in whole-system observables and
+radial profiles, including Irving–Kirkwood shells. MPI ranks process different frames and write results in increasing
+step order.
 
 ### Whole-system observables at dump steps
 
@@ -406,25 +408,29 @@ Legacy inputs retain `bocp_trajectory_version` and receive the corresponding `tr
 Let $F$ be the selected frame count, $S$ the number of spheres and $B$ the bin count of the particular profile.
 Rows follow increasing global step order. Only requested groups appear.
 
-| Dataset                                                                                       | Shape   | Type and contents                                                                   |
-| --------------------------------------------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------- |
-| `/step`, `/phase`                                                                             | `[F]`   | uint64 global steps and uint8 phase codes as in BP5                                 |
-| `/whole_system/phase_step`, `/whole_system/time`                                              | `[F]`   | uint64 phase steps and float64 simulation times                                     |
-| `/whole_system/temperature`, `/whole_system/pressure`, six `/whole_system/*_per_ion` datasets | `[F]`   | float64 quantities with the driver CSV names and definitions, sampled at dump steps |
-| `/spheres/radii`                                                                              | `[S]`   | float64 radii from the wall inward                                                  |
-| `/spheres/kinetic`, `/spheres/ion_background`                                                 | `[F,S]` | float64 twice the enclosed kinetic energy and signed background virial              |
-| `/spheres/ion_ion`, `/spheres/ion_ion_restricted`                                             | `[F,S]` | float64 enclosed and restricted ion–ion virials                                     |
-| `/spheres/pressure`, `/spheres/pressure_restricted`                                           | `[F,S]` | float64 pressure estimates defined below                                            |
-| `/f_p/counts`, `/f_c/counts`                                                                  | `[F,B]` | uint64 shell counts                                                                 |
-| `/g/cab`, `/g/mab`                                                                            | `[F,B]` | uint64 ordered neighbor and eligible reference counts                               |
-| `/g/cab_total`, `/g/mab_total`                                                                | `[B]`   | uint64 sums of the corresponding counts over frames                                 |
-| `bin_edges` in each of `/f_p`, `/f_c`, `/g`                                                   | `[B+1]` | float64 shell edges in increasing order                                             |
-| `values` in each profile group                                                                | `[B]`   | float64 normalized estimates over all selected frames                               |
+| Dataset                                                                                       | Shape          | Type and contents                                                                   |
+| --------------------------------------------------------------------------------------------- | -------------- | ----------------------------------------------------------------------------------- |
+| `/step`, `/phase`                                                                             | `[F]`          | uint64 global steps and uint8 phase codes as in BP5                                 |
+| `/whole_system/phase_step`, `/whole_system/time`                                              | `[F]`          | uint64 phase steps and float64 simulation times                                     |
+| `/whole_system/temperature`, `/whole_system/pressure`, six `/whole_system/*_per_ion` datasets | `[F]`          | float64 quantities with the driver CSV names and definitions, sampled at dump steps |
+| `/spheres/radii`                                                                              | `[S]`          | float64 radii from the wall inward                                                  |
+| `/spheres/kinetic`, `/spheres/ion_background`                                                 | `[F,S]`        | float64 twice the enclosed kinetic energy and signed background virial              |
+| `/spheres/ion_ion`, `/spheres/ion_ion_restricted`                                             | `[F,S]`        | float64 enclosed and restricted ion–ion virials                                     |
+| `/spheres/pressure`, `/spheres/pressure_restricted`                                           | `[F,S]`        | float64 pressure estimates defined below                                            |
+| `/ik/bin_edges`, `/ik/shell_volumes`                                                          | `[B+1]`, `[B]` | float64 shell boundaries from center to wall and exact shell volumes                |
+| `/ik/kinetic_rr`, `/ik/kinetic_tt`                                                            | `[F,B]`        | float64 radial and mean tangential kinetic pressures                                |
+| `/ik/pair_rr`, `/ik/pair_tt`                                                                  | `[F,B]`        | float64 radial and mean tangential pair pressures                                   |
+| `/ik/pressure_rr`, `/ik/pressure_tt`                                                          | `[F,B]`        | float64 sums of the corresponding kinetic and pair pressures                        |
+| `/f_p/counts`, `/f_c/counts`                                                                  | `[F,B]`        | uint64 shell counts                                                                 |
+| `/g/cab`, `/g/mab`                                                                            | `[F,B]`        | uint64 ordered neighbor and eligible reference counts                               |
+| `/g/cab_total`, `/g/mab_total`                                                                | `[B]`          | uint64 sums of the corresponding counts over frames                                 |
+| `bin_edges` in `/f_p`, `/f_c`, `/g`                                                           | `[B+1]`        | float64 shell edges in increasing order                                             |
+| `values` in `/f_p`, `/f_c`, `/g`                                                              | `[B]`          | float64 normalized estimates over all selected frames                               |
 
-Each profile stores its nominal width as the float64 attribute `dr`. The `/g` group also records `mode`,
-`s_max` and, for core mode, `core_radius`. Bins with no eligible references have NaN in `/g/values`.
-Sphere observables are production-only. Equilibration rows contain NaN for these fields, preserving alignment
-with `/step`. A production sphere containing no ions has zero for all six observables.
+Each profile stores its nominal width as the float64 attribute `dr`. The `/g` group also records `mode`, `s_max` and,
+for core mode, `core_radius`. Bins with no eligible references have NaN in `/g/values`. The cumulative `/spheres`
+observables are production-only. Equilibration rows contain NaN for these fields, preserving alignment with `/step`. A
+production sphere containing no ions has zero for all six observables.
 
 For example, compare both pressure estimates and read the matched density profile.
 
@@ -446,6 +452,69 @@ with h5py.File("comparison-analysis.h5") as data:
 ```
 
 [border-correction]: https://book.spatstat.org/sample-chapters/chapter07.pdf#page=17
+
+### Irving–Kirkwood pressure in finite shells
+
+Enable `--ik-shells B` to sample the radial pressure $P_{rr}$ and the mean of the two tangential normal pressures
+$P_{tt}=(P_{\theta\theta}+P_{\phi\phi})/2$. These are volume averages over each shell, in the same pressure
+units as `/spheres`. Both algorithms use positions and velocities from the existing trajectory. The default
+`direct` method is the reference calculation. Select `accelerated` explicitly for dense grids.
+
+```sh
+bocp-analyze bocp.bp --ik-shells 50 --output-prefix direct
+bocp-analyze bocp.bp --ik-shells 50 --ik-algorithm accelerated --output-prefix accelerated
+```
+
+You can combine either calculation with the other analysis flags. For example, this command writes all the requested
+groups into `combined-analysis.h5`.
+
+```sh
+bocp-analyze bocp.bp --ik-shells 880 --ik-algorithm accelerated --fc-bins 880 \
+  --pressure-spheres 880 --whole-system --output-prefix combined
+```
+
+The `/ik` group appears only with `--ik-shells`. Its attributes are `algorithm`, nominal width `dr` and,
+for the accelerated algorithm, `chebyshev_terms`. Shells follow the same increasing edges $kR/B$ and inclusive
+upper boundaries as `--fc-bins B`. `--include-equilibration` also computes IK values on saved equilibration
+frames. The kinetic term assumes zero mean flow. Keep the two phases separate when averaging.
+
+```python
+import h5py
+
+with h5py.File("combined-analysis.h5") as data:
+    ik = data["ik"]
+    production = data["phase"][:] == 1
+    rr = ik["pressure_rr"][production]
+    tt = ik["pressure_tt"][production]
+    print(ik.attrs["algorithm"], (rr - tt).mean(axis=0))
+```
+
+**Definition.** We integrate the straight-line Irving–Kirkwood tensor using the local projections of
+[Heyes et al., Eqs. 12–14](https://doi.org/10.1063/1.4862915). The background is an external body force.
+The wall impulse contributes only to the whole-system balance. Each ion in the shell contributes $v_r^2$
+and $(|\mathbf v|^2-v_r^2)/2$ to the radial and tangential kinetic numerators. An ion exactly at the origin
+contributes $|\mathbf v|^2/3$ to each by an isotropic convention.
+
+For an unordered pair of separation $L$, let $b$ be the perpendicular distance from the vessel center to the
+line through the ions. Measure distance $s$ along the line from the point of closest approach. Split the segment
+there if necessary, so $s$ increases outwards on each piece. For each interval $[a,c]$ lying in the shell, set
+
+$$
+D=c-a,\qquad H=b\left[\arctan(c/b)-\arctan(a/b)\right],\qquad H=0\ \text{at}\ b=0 .
+$$
+
+The local radial projection is $s^2/(b^2+s^2)$. Integration gives $(D-H)/L^2$ for the radial numerator and
+$H/(2L^2)$ for the mean tangential numerator. Both pieces contribute when a segment traverses the shell twice.
+An empty shell can therefore carry pair pressure. Divide each numerator by $4\pi(r_+^3-r_-^3)/3$.
+The volume integral of `pressure_rr + 2 * pressure_tt` over all shells equals $2K+\sum_{i<j}1/L_{ij}$.
+
+**Cost and accuracy.** The direct method integrates every intersected piece analytically. The accelerated method
+keeps all pairs and integrates partial shells and the region near tangency directly. It groups lines by $b$ and uses
+16-term Chebyshev interpolation of the smooth integrals for complete shells farther out. Differences of accumulated
+moments at the start and end of each range avoid visiting each shell separately for every pair. The interpolation
+adds approximation error. Use the direct method on selected frames to check sensitive differences. For 880 shells the
+accelerated method uses about 25 MiB of extra workspace per OpenMP thread on each active MPI rank. For coarse grids
+or few ions the direct method can be faster.
 
 ### Pressure in concentric spheres
 
