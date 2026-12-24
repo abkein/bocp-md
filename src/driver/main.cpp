@@ -61,7 +61,7 @@ namespace {
     auto out = bocp::parameters(c);
     out.update({
         {"driver_run", true},
-        {"bocp_version", "0.2.3"},
+        {"bocp_version", "0.2.4"},
         {"units", "m=q=r_s=1; energy_per_ion; time=tau_0"},
         {"model", "direct_coulomb+uniform_background; wall=collision_resolved_specular"},
         {"initialization_rng", "mt19937_64; thermostat_rng=philox4x32-10+box_muller"},
