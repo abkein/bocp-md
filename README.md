@@ -1,11 +1,11 @@
 # BOCP molecular dynamics
 
-C++23 molecular dynamics for ions in a reflecting sphere with a uniform neutralizing background, based on the BOCP model
-in [bocp.tex](bocp.tex). MPI distributes exact Coulomb pair evaluations across nodes; OpenMP distributes them across
-threads. The `bocp` driver writes scalar diagnostics and optional BP5 trajectories. The `bocp-analyze` utility
-computes whole-system observables, radial distributions and concentric-sphere pressures from saved frames and writes
-one HDF5 file. The two programs live in `src/driver/` and `src/analyzer/`. They share state, observables, schema
-types, validation helpers and MPI startup in `src/common/`.
+C++23 molecular dynamics for ions in a reflecting sphere with a uniform neutralizing background, based on the BOCP
+model. MPI distributes exact Coulomb pair evaluations across nodes; OpenMP distributes them across threads. The `bocp`
+driver writes scalar diagnostics and optional BP5 trajectories. The `bocp-analyze` utility computes whole-system
+observables, radial distributions and concentric-sphere pressures from saved frames and writes one HDF5 file. The two
+programs live in `src/driver/` and `src/analyzer/`. They share state, observables, schema types, validation helpers and
+MPI startup in `src/common/`.
 
 ## Physical model
 
@@ -80,7 +80,7 @@ launches use one MPI rank and two OpenMP threads. GCC collects counters with ato
 final build. For a Nix overlay or a direct
 `callPackage` consumer, select the same package with `bocp.override { enablePgo = true; }`.
 
-The optional Nix argument `arch` sets `NIX_CFLAGS_COMPILE=-march=<arch>` for the whole build. For Fisher's EPYC 7301,
+The optional Nix argument `arch` sets `NIX_CFLAGS_COMPILE=-march=<arch>` for the whole build. For EPYC 7301,
 the following command targets Zen 1 in both PGO passes. The build host must be able to run the resulting instructions
 for training and tests.
 
@@ -92,10 +92,9 @@ For development, choose a persistent build directory and enter the development s
 
 ```sh
 nix develop
-build_dir=/home/kein/codex-files/bocp-md/build
-cmake -S . -B "${build_dir}" -DCMAKE_BUILD_TYPE=Release
-cmake --build "${build_dir}" --parallel 4
-ctest --test-dir "${build_dir}" --output-on-failure
+cmake -S . -B ./build -DCMAKE_BUILD_TYPE=Release
+cmake --build ./build --parallel 4
+ctest --test-dir ./build --output-on-failure
 ```
 
 To build with PGO directly, use GCC and keep the same build directory, compiler, and target flags for both passes.
@@ -103,12 +102,11 @@ The training target refreshes the counters in `pgo-data/` and writes its generat
 under that build directory.
 
 ```sh
-build_dir=/home/kein/codex-files/bocp-md/build-pgo
-cmake -S . -B "${build_dir}" -DCMAKE_BUILD_TYPE=Release -DBOCP_PGO_MODE=generate
-cmake --build "${build_dir}" --parallel 4 --target train-pgo
-cmake -S . -B "${build_dir}" -DBOCP_PGO_MODE=use
-cmake --build "${build_dir}" --parallel 4
-ctest --test-dir "${build_dir}" --output-on-failure
+cmake -S . -B ./build -DCMAKE_BUILD_TYPE=Release -DBOCP_PGO_MODE=generate
+cmake --build ./build --parallel 4 --target train-pgo
+cmake -S . -B ./build -DBOCP_PGO_MODE=use
+cmake --build ./build --parallel 4
+ctest --test-dir ./build --output-on-failure
 ```
 
 For a direct build, load CMake, a C++23 compiler, MPI, OpenMP, nlohmann/json,
@@ -120,7 +118,7 @@ the installed executables with their matching MPI installation. The core request
 Release builds enable interprocedural optimization (IPO/LTO) when the toolchain supports it. By default both Nix
 variants use the toolchain's target architecture, strict floating point and checked force-kernel MPI calls. On x86 with
 GCC, standard Release builds prefer 256-bit vectors for force evaluation where the target ISA permits them. PGO uses
-GCC's own width selection in both passes. On four Fisher EPYC 7301 nodes with 100,000 ions, the December 2026 study
+GCC's own width selection in both passes. On four EPYC 7301 nodes with 100,000 ions, a benchmark
 measured 0.229 s per force evaluation with the wider IPO build and 0.161 s with default-width IPO plus PGO.
 
 | CMake setting          | Nix argument    | Default         | Effect                                                       |
@@ -145,12 +143,11 @@ It also verifies unchanged spacing, containment, the displaced central ion, and 
 Inside `nix develop`:
 
 ```sh
-mkdir -p /home/kein/codex-files/bocp-md/runs
+mkdir -p ./runs
 OMP_NUM_THREADS=2 mpiexec -n 2 --bind-to none \
-        /home/kein/codex-files/bocp-md/build/bocp \
-        --particles 512 --gamma 10 --dt 0.001 \
+        ./build/bocp --particles 512 --gamma 10 --dt 0.001 \
         --equil-steps 1000 --steps 2000 --sample-every 100 \
-        --seed 1 --output /home/kein/codex-files/bocp-md/runs/example.csv
+        --seed 1 --output ./runs/example.csv
 ```
 
 This is a usage example, not an established equilibration or accuracy prescription. Specify `--equil-steps 0` for
@@ -311,8 +308,7 @@ intermediate equilibration frames. The shared boundary belongs to production. Se
 the BP dataset directory. Without a dump stride the driver writes only scalar output and metadata.
 
 For dense dumps, `--dump-async` overlaps BP5 writes with the next integration step. Synchronous writes are the
-default. In the Fisher every-step test, asynchronous writes reduced the 95th-percentile step from 1.406 to 1.192 s.
-Full launch times through close were similar. Use the final JSON elapsed time when comparing the two modes.
+default. Use the final JSON elapsed time when comparing the two modes.
 
 Each frame has uint64 `step` (global) and `phase_step` (within phase), uint8 `phase` (0 for equilibration,
 1 for production), and float64 `time` (global step times `dt`) and `cumulative_wall_impulse`.
@@ -553,19 +549,15 @@ combine SIMD blocks of 128 pairs. Summing from smaller to larger spheres then gi
 
 ## Four-node benchmarks
 
-Fisher's medium nodes have 32 physical cores. The measured four-node MD layout uses four MPI ranks per node and eight
+The measured four-node MD layout uses four MPI ranks per node and eight
 OpenMP threads per rank. With Slurm, request one hardware thread per core on the allocation and on the actual job step.
-The following step uses Fisher's PMI2 launcher inside such a four-node allocation.
+The following step uses PMI2 launcher inside such a four-node allocation.
 
 ```sh
 export OMP_NUM_THREADS=8 OMP_PLACES=cores OMP_PROC_BIND=close
 srun --mpi=pmi2 --nodes=4 --ntasks=16 --ntasks-per-node=4 --cpus-per-task=8 --hint=nomultithread \
     bocp --particles 100000 --benchmark --output force.csv
 ```
-
-The original Fisher step with `--cpu-bind=cores` placed 32 workers on 16 physical cores per node. Correcting placement
-reduced the same binary's 100,000-ion force time from 0.377 to 0.250 s on four nodes. For pressure analysis, choose
-the rank count with the frame count in mind. Each rank processes a complete frame at a time.
 
 The following commands assume an allocation containing all four nodes, a shared executable path, and Open MPI. Its
 [launch documentation](https://docs.open-mpi.org/en/v5.0.10/man-openmpi/man1/mpirun.1.html) describes process mapping,
@@ -601,12 +593,8 @@ ranks, distinct-pair count, and aggregate distinct pairs per second. Timing incl
 checks, background forces, and MPI communication, but excludes integration and sampling. Measure a short simulation as
 well before projecting full run cost.
 
-There are 44,999,850,000 distinct pairs for 300,000 ions and 244,999,650,000 for 700,000 ions, per timestep. Work is
-quadratic, with one new force evaluation per Verlet step after initialization. No cluster throughput is assumed by the
-program.
-
 Positions, velocities, and forces are replicated on each rank. The triangular pair matrix defaults to 256-by-256 tiles.
-For sustained 10,000-ion runs, a 128-wide build improved load balance on four Fisher nodes and reduced force time from
+For sustained 10,000-ion runs, a 128-wide build improved load balance on four nodes and reduced force time from
 3.40 to 3.12 ms. At 100,000 ions the timing ranges overlapped. Tiles are assigned cyclically across ranks and statically
 across threads. Each thread has a private force buffer; the merged forces are summed with `MPI_Allreduce`. This avoids
 force-update atomics and quadratic storage. All ranks advance identical state, including identically indexed thermostat
