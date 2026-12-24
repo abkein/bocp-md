@@ -3,7 +3,7 @@
 C++23 molecular dynamics for ions in a reflecting sphere with a uniform neutralizing background, based on the BOCP
 model. MPI distributes exact Coulomb pair evaluations across nodes; OpenMP distributes them across threads. The `bocp`
 driver writes scalar diagnostics and optional BP5 trajectories. The `bocp-analyze` utility computes whole-system
-observables, radial distributions and concentric-sphere pressures from saved frames and writes one HDF5 file. The two
+observables, radial distributions and concentric-sphere pressures from saved frames and writes one BP5 dataset. The two
 programs live in `src/driver/` and `src/analyzer/`. They share state, observables, schema types, validation helpers and
 MPI startup in `src/common/`.
 
@@ -110,9 +110,9 @@ ctest --test-dir ./build --output-on-failure
 ```
 
 For a direct build, load CMake, a C++23 compiler, MPI, OpenMP, nlohmann/json,
-[argparse 3.2](https://github.com/p-ranav/argparse), ADIOS2 with BP5 C++ support and HDF5 with the `hdf5` pkg-config
-module. Use a compatible HDF5 library for ADIOS2 and the analyzer. Only rank zero writes HDF5. The tests use Python
-3.10+ and h5py. Select the MPI compiler wrapper with `-DCMAKE_CXX_COMPILER=mpicxx` if needed. Run both the training and
+[argparse 3.2](https://github.com/p-ranav/argparse) and ADIOS2 with BP5 and MPI-enabled C++ bindings
+(`adios2::cxx_mpi`). The tests use Python 3.10+, NumPy and the ADIOS2 Python bindings.
+Select the MPI compiler wrapper with `-DCMAKE_CXX_COMPILER=mpicxx` if needed. Run both the training and
 the installed executables with their matching MPI installation. The core requests `MPI_THREAD_FUNNELED`.
 
 Release builds enable interprocedural optimization (IPO/LTO) when the toolchain supports it. By default both Nix
@@ -281,7 +281,7 @@ P(t) = p_0(t) - \frac{R}{3V\,\Delta t}\sum_{\mathrm{hits}} 2 v_n^{\mathrm{in}},
 p_0(t)=\frac{2K(t)+\sum_{i<j}1/r_{ij}(t)-\sum_i |\mathbf r_i(t)|^2}{3V}.
 $$
 
-Here $p_0(t)$ equals the outer entry of `/spheres/pressure`. Each reflection transfers
+Here $p_0(t)$ equals the outer entry of `spheres/pressure`. Each reflection transfers
 outward normal momentum $2v_n^{\mathrm{in}}$ to the wall in the simulation's unit-mass convention. The impulse
 on the ion points inward, giving the negative sign. The sum includes all reflections since the previous sample
 in the same phase, and $\Delta t$ is the actual simulated duration of that interval. At phase step zero the wall
@@ -329,8 +329,8 @@ step order.
 bocp-analyze run.bp --whole-system
 ```
 
-The `/whole_system` group in `run-analysis.h5` stores the phase step, simulation time, temperature,
-six per-ion energies and whole-system pressure. Global steps and phases are at the file root. You can combine
+The `whole_system/*` variables in `run-analysis.bp` store the phase step, simulation time, temperature,
+six per-ion energies and whole-system pressure. The `step` and `phase` arrays index every row. You can combine
 `--whole-system` with radial profiles and `--pressure-spheres` in the same invocation.
 
 All physical quantities come from the BP5 trajectory. The saved velocity gives the instantaneous
@@ -389,44 +389,49 @@ $$
 g_{ab}=\frac{\sum_t C_{ab}(t)}{(b^3-a^3)\sum_t M_{ab}(t)}.
 $$
 
-### HDF5 analysis output
+### Parallel BP5 analysis output
 
-Each invocation writes one HDF5 file, `<stem>-analysis.h5`. The default stem is the input trajectory path without
-its extension. `--output-prefix PATH` changes the stem and `--analysis-output PATH` sets the exact filename.
-The parent directory must exist. `--overwrite` replaces the file with the current selection. The analyzer reads
-only the BP5 trajectory. Earlier analyzer BP5, JSON and CSV files are left untouched.
+Each invocation writes one ADIOS2 BP5 dataset, `<stem>-analysis.bp`. The default stem is the input trajectory path
+without its extension. `--output-prefix PATH` changes the stem and `--analysis-output PATH` sets the exact dataset
+directory. Its parent must exist. Use `--overwrite` to replace an existing BP dataset with the current selection.
+The input and output directories must be disjoint. Existing HDF5 results at the old default path are left untouched.
 
-The root attributes include `analysis_schema` (uint32, initially 1), the trajectory attributes, `frames`
+The entire analysis occupies **one BP5 step**. Each MPI rank writes its own contiguous blocks of rows to global
+arrays. Rank zero writes the shared grids, then writes pooled profiles after MPI sums the counts across ranks.
+ADIOS2 handles aggregation, so several ranks may share a data file. Read the arrays by name without a leading slash.
+Use `bpls -la run-analysis.bp` to inspect variables and attributes.
+
+The attributes include `analysis_schema` (uint32, version 2), the trajectory attributes, `frames`
 (number of selected frames), `first_step` and `last_step` (inclusive requested uint64 bounds, default 0 and
 $2^{64}-1$), and `include_equilibration` (uint8). The analysis and trajectory schemas evolve independently.
 Legacy inputs retain `bocp_trajectory_version` and receive the corresponding `trajectory_schema`.
 
 Let $F$ be the selected frame count, $S$ the number of spheres and $B$ the bin count of the particular profile.
-Rows follow increasing global step order. Only requested groups appear.
+Rows follow increasing global step order. Only requested quantities appear.
 
-| Dataset                                                                                       | Shape          | Type and contents                                                                   |
-| --------------------------------------------------------------------------------------------- | -------------- | ----------------------------------------------------------------------------------- |
-| `/step`, `/phase`                                                                             | `[F]`          | uint64 global steps and uint8 phase codes as in BP5                                 |
-| `/whole_system/phase_step`, `/whole_system/time`                                              | `[F]`          | uint64 phase steps and float64 simulation times                                     |
-| `/whole_system/temperature`, `/whole_system/pressure`, six `/whole_system/*_per_ion` datasets | `[F]`          | float64 quantities with the driver CSV names and definitions, sampled at dump steps |
-| `/spheres/radii`                                                                              | `[S]`          | float64 radii from the wall inward                                                  |
-| `/spheres/kinetic`, `/spheres/ion_background`                                                 | `[F,S]`        | float64 twice the enclosed kinetic energy and signed background virial              |
-| `/spheres/ion_ion`, `/spheres/ion_ion_restricted`                                             | `[F,S]`        | float64 enclosed and restricted ion–ion virials                                     |
-| `/spheres/pressure`, `/spheres/pressure_restricted`                                           | `[F,S]`        | float64 pressure estimates defined below                                            |
-| `/ik/bin_edges`, `/ik/shell_volumes`                                                          | `[B+1]`, `[B]` | float64 shell boundaries from center to wall and exact shell volumes                |
-| `/ik/kinetic_rr`, `/ik/kinetic_tt`                                                            | `[F,B]`        | float64 radial and mean tangential kinetic pressures                                |
-| `/ik/pair_rr`, `/ik/pair_tt`                                                                  | `[F,B]`        | float64 radial and mean tangential pair pressures                                   |
-| `/ik/pressure_rr`, `/ik/pressure_tt`                                                          | `[F,B]`        | float64 sums of the corresponding kinetic and pair pressures                        |
-| `/f_p/counts`, `/f_c/counts`                                                                  | `[F,B]`        | uint64 shell counts                                                                 |
-| `/g/cab`, `/g/mab`                                                                            | `[F,B]`        | uint64 ordered neighbor and eligible reference counts                               |
-| `/g/cab_total`, `/g/mab_total`                                                                | `[B]`          | uint64 sums of the corresponding counts over frames                                 |
-| `bin_edges` in `/f_p`, `/f_c`, `/g`                                                           | `[B+1]`        | float64 shell edges in increasing order                                             |
-| `values` in `/f_p`, `/f_c`, `/g`                                                              | `[B]`          | float64 normalized estimates over all selected frames                               |
+| Variable                                                                                    | Shape          | Type and contents                                                                   |
+| ------------------------------------------------------------------------------------------- | -------------- | ----------------------------------------------------------------------------------- |
+| `step`, `phase`                                                                             | `[F]`          | uint64 global steps and uint8 phase codes as in BP5                                 |
+| `whole_system/phase_step`, `whole_system/time`                                              | `[F]`          | uint64 phase steps and float64 simulation times                                     |
+| `whole_system/temperature`, `whole_system/pressure`, six `whole_system/*_per_ion` variables | `[F]`          | float64 quantities with the driver CSV names and definitions, sampled at dump steps |
+| `spheres/radii`                                                                             | `[S]`          | float64 radii from the wall inward                                                  |
+| `spheres/kinetic`, `spheres/ion_background`                                                 | `[F,S]`        | float64 twice the enclosed kinetic energy and signed background virial              |
+| `spheres/ion_ion`, `spheres/ion_ion_restricted`                                             | `[F,S]`        | float64 enclosed and restricted ion–ion virials                                     |
+| `spheres/pressure`, `spheres/pressure_restricted`                                           | `[F,S]`        | float64 pressure estimates defined below                                            |
+| `ik/bin_edges`, `ik/shell_volumes`                                                          | `[B+1]`, `[B]` | float64 shell boundaries from center to wall and exact shell volumes                |
+| `ik/kinetic_rr`, `ik/kinetic_tt`                                                            | `[F,B]`        | float64 radial and mean tangential kinetic pressures                                |
+| `ik/pair_rr`, `ik/pair_tt`                                                                  | `[F,B]`        | float64 radial and mean tangential pair pressures                                   |
+| `ik/pressure_rr`, `ik/pressure_tt`                                                          | `[F,B]`        | float64 sums of the corresponding kinetic and pair pressures                        |
+| `f_p/counts`, `f_c/counts`                                                                  | `[F,B]`        | uint64 shell counts                                                                 |
+| `g/cab`, `g/mab`                                                                            | `[F,B]`        | uint64 ordered neighbor and eligible reference counts                               |
+| `g/cab_total`, `g/mab_total`                                                                | `[B]`          | uint64 sums of the corresponding counts over frames                                 |
+| `bin_edges` in `f_p`, `f_c`, `g`                                                            | `[B+1]`        | float64 shell edges in increasing order                                             |
+| `values` in `f_p`, `f_c`, `g`                                                               | `[B]`          | float64 normalized estimates over all selected frames                               |
 
-Each profile stores its nominal width as the float64 attribute `dr`. The `/g` group also records `mode`, `s_max` and,
-for core mode, `core_radius`. Bins with no eligible references have NaN in `/g/values`. The cumulative `/spheres`
-observables are production-only. Equilibration rows contain NaN for these fields, preserving alignment with `/step`. A
-production sphere containing no ions has zero for all six observables.
+Each profile stores its nominal width as a float64 attribute such as `f_c/dr`. The pair distribution also records
+`g/mode`, `g/s_max` and, for core mode, `g/core_radius`. Bins with no eligible references have NaN in `g/values`.
+The cumulative `spheres/*` observables are production-only. Equilibration rows contain NaN for these fields,
+preserving alignment with `step`. A production sphere containing no ions has zero for all six observables.
 
 For example, compare both pressure estimates and read the matched density profile.
 
@@ -435,15 +440,15 @@ bocp-analyze bocp.bp --whole-system --pressure-spheres 50 --fc-dr pressure --out
 ```
 
 ```python
-import h5py
+import adios2
 
-with h5py.File("comparison-analysis.h5") as data:
-    assert data.attrs["analysis_schema"] == 1
-    production = data["phase"][:] == 1
-    radii = data["spheres/radii"][:]
-    enclosed = data["spheres/pressure"][production]
-    restricted = data["spheres/pressure_restricted"][production]
-    density = data["f_c/values"][:]
+with adios2.FileReader("comparison-analysis.bp") as data:
+    assert data.read_attribute("analysis_schema") == 2
+    production = data.read("phase") == 1
+    radii = data.read("spheres/radii")
+    enclosed = data.read("spheres/pressure")[production]
+    restricted = data.read("spheres/pressure_restricted")[production]
+    density = data.read("f_c/values")
     print(radii, (restricted - enclosed).mean(axis=0))
 ```
 
@@ -453,7 +458,7 @@ with h5py.File("comparison-analysis.h5") as data:
 
 Enable `--ik-shells B` to sample the radial pressure $P_{rr}$ and the mean of the two tangential normal pressures
 $P_{tt}=(P_{\theta\theta}+P_{\phi\phi})/2$. These are volume averages over each shell, in the same pressure
-units as `/spheres`. Both algorithms use positions and velocities from the existing trajectory. The default
+units as `spheres`. Both algorithms use positions and velocities from the existing trajectory. The default
 `direct` method is the reference calculation. Select `accelerated` explicitly for dense grids.
 
 ```sh
@@ -462,27 +467,26 @@ bocp-analyze bocp.bp --ik-shells 50 --ik-algorithm accelerated --output-prefix a
 ```
 
 You can combine either calculation with the other analysis flags. For example, this command writes all the requested
-groups into `combined-analysis.h5`.
+variables into `combined-analysis.bp`.
 
 ```sh
 bocp-analyze bocp.bp --ik-shells 880 --ik-algorithm accelerated --fc-bins 880 \
   --pressure-spheres 880 --whole-system --output-prefix combined
 ```
 
-The `/ik` group appears only with `--ik-shells`. Its attributes are `algorithm`, nominal width `dr` and,
-for the accelerated algorithm, `chebyshev_terms`. Shells follow the same increasing edges $kR/B$ and inclusive
+The `ik/*` variables appear only with `--ik-shells`. Their attributes are `ik/algorithm`, nominal width `ik/dr` and,
+for the accelerated algorithm, `ik/chebyshev_terms`. Shells follow the same increasing edges $kR/B$ and inclusive
 upper boundaries as `--fc-bins B`. `--include-equilibration` also computes IK values on saved equilibration
 frames. The kinetic term assumes zero mean flow. Keep the two phases separate when averaging.
 
 ```python
-import h5py
+import adios2
 
-with h5py.File("combined-analysis.h5") as data:
-    ik = data["ik"]
-    production = data["phase"][:] == 1
-    rr = ik["pressure_rr"][production]
-    tt = ik["pressure_tt"][production]
-    print(ik.attrs["algorithm"], (rr - tt).mean(axis=0))
+with adios2.FileReader("combined-analysis.bp") as data:
+    production = data.read("phase") == 1
+    rr = data.read("ik/pressure_rr")[production]
+    tt = data.read("ik/pressure_tt")[production]
+    print(data.read_attribute("ik/algorithm"), (rr - tt).mean(axis=0))
 ```
 
 **Definition.** We integrate the straight-line Irving–Kirkwood tensor using the local projections of
@@ -542,7 +546,7 @@ p_k^{(a)}=\frac{A_k+C_k^{(a)}+B_k}{3V_k},
 \qquad a\in\{\mathrm{enclosed},\mathrm{restricted}\}.
 $$
 
-Neither estimator includes the wall impulse in `/whole_system/pressure`. The analyzer accumulates saved force
+Neither estimator includes the wall impulse in `whole_system/pressure`. The analyzer accumulates saved force
 moments by shell in one pass. For the enclosed interior terms it groups ions from the wall inward, evaluates
 each eligible pair once and adds its energy to the smallest sphere containing both ions. Compensated sums
 combine SIMD blocks of 128 pairs. Summing from smaller to larger spheres then gives every cumulative term.

@@ -118,7 +118,7 @@ namespace {
     option("--output-prefix", "Output stem (default trajectory stem)", [&](const auto& v) {
       prefix = v;
     });
-    option("--analysis-output", "HDF5 file (default <prefix>-analysis.h5)", [&](const auto& v) {
+    option("--analysis-output", "BP5 dataset (default <prefix>-analysis.bp)", [&](const auto& v) {
       options.analysis_output = v;
     });
     parser.parse_args(argc, argv);
@@ -158,7 +158,7 @@ namespace {
       auto base       = path.has_filename() ? path : path.parent_path();
       prefix          = base.replace_extension().string();
     }
-    if (options.analysis_output.empty()) { options.analysis_output = prefix + "-analysis.h5"; }
+    if (options.analysis_output.empty()) { options.analysis_output = prefix + "-analysis.bp"; }
     return options;
   }
 
@@ -191,35 +191,45 @@ namespace {
     bocp::extend_pair_grid(grid, farthest);
   }
 
-  void check_output_paths(const Options& options) {
-    bocp::require_distinct_paths(options.input, options.analysis_output);
+  void check_existing_output(const Options& options) {
+    namespace fs     = std::filesystem;
     const auto& path = options.analysis_output;
-    if (std::filesystem::exists(path)) {
-      if (!options.overwrite) { throw std::runtime_error(path + " already exists. Choose a different --output-prefix or use --overwrite"); }
-      if (!std::filesystem::is_regular_file(path)) { throw std::invalid_argument("Expected an output file at " + path); }
+    if (!options.overwrite) { throw std::runtime_error(path + " already exists. Choose a different --output-prefix or use --overwrite"); }
+    if (!fs::is_regular_file(fs::path(path) / "md.idx")) { throw std::invalid_argument("Expected an existing BP dataset to overwrite at " + path); }
+    // BP5 reopens members in place. A link could redirect that write into the trajectory.
+    for (const auto& member : fs::directory_iterator(path)) {
+      if (member.is_symlink() || (member.is_regular_file() && member.hard_link_count() > 1)) {
+        throw std::invalid_argument("Refusing to overwrite linked BP member " + member.path().string());
+      }
     }
   }
 
-  // Each batch contains one frame per active rank. The writer receives them
-  // in step order and pools the same integers that go into the HDF5 datasets.
-  template <class Buffer>
-  void to_writer(Buffer& values, const MPI_Datatype type, const int source, const int rank) {    //NOLINT(misc-misplaced-const)
-    if (source == 0) { return; }
-    const int count = static_cast<int>(values.size());
-    if (rank == source) {
-      bocp::mpi_check(MPI_Send(values.data(), count, type, 0, 0, MPI_COMM_WORLD), "MPI_Send(frame result)");
-    } else if (rank == 0) {
-      bocp::mpi_check(MPI_Recv(values.data(), count, type, source, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE), "MPI_Recv(frame result)");
-    }
-  }
-
-  void collect_counts(bocp::Counts& counts, bocp::Counts& totals, const int source, const int rank) {
-    if (counts.empty()) { return; }
-    to_writer(counts, MPI_UINT64_T, source, rank);
-    if (rank != 0) { return; }
+  void accumulate(const bocp::Counts& counts, bocp::Counts& totals) {
     for (std::size_t i = 0; i < counts.size(); ++i) {
       if (counts[i] > std::numeric_limits<std::uint64_t>::max() - totals[i]) { throw std::overflow_error("Pooled radial count overflow"); }
       totals[i] += counts[i];
+    }
+  }
+
+  void reduce_counts(bocp::Counts& totals, const int rank) {
+    if (totals.empty()) { return; }
+    // Sum 32-bit halves separately so even INT_MAX ranks cannot wrap MPI_SUM.
+    bocp::Counts high(totals.size());
+    for (std::size_t i = 0; i < totals.size(); ++i) {
+      high[i]    = totals[i] >> 32;
+      totals[i] &= UINT32_MAX;
+    }
+    for (auto* part : {&totals, &high}) {
+      auto* receive = rank == 0 ? part->data() : nullptr;
+      bocp::mpi_check(MPI_Reduce(rank == 0 ? MPI_IN_PLACE : part->data(), receive, static_cast<int>(part->size()),    // NOLINT(mpi-type-mismatch)
+                                 MPI_UINT64_T, MPI_SUM, 0, MPI_COMM_WORLD),
+                      "MPI_Reduce(profile counts)");
+    }
+    if (rank != 0) { return; }
+    for (std::size_t i = 0; i < totals.size(); ++i) {
+      high[i] += totals[i] >> 32;
+      if (high[i] > UINT32_MAX) { throw std::overflow_error("Pooled radial count overflow"); }
+      totals[i] = (high[i] << 32) | (totals[i] & UINT32_MAX);
     }
   }
 
@@ -237,7 +247,10 @@ namespace {
     }
     if (frames.empty() || ((options.spheres != 0U) && !has_production)) { throw std::invalid_argument("No matching frames for requested analysis"); }
     auto grids = make_grids(options, reader.radius());
-    if (rank == 0) { check_output_paths(options); }
+    if (rank == 0) {
+      bocp::require_distinct_paths(options.input, options.analysis_output);
+      if (std::filesystem::exists(options.analysis_output)) { check_existing_output(options); }
+    }
     const auto spheres = bocp::make_pressure_spheres(reader.radius(), options.spheres);
     bocp::SpherePressures pressures(spheres.size());
     const bocp::IKGrid ik_grid(reader.radius(), options.ik_shells, options.ik_algorithm);
@@ -252,46 +265,48 @@ namespace {
     }
     if (grids.fp.bins() != 0U) { find_pair_extent(reader, frames, state.position, grids.fp, rank, ranks); }
     bocp::ProfileCounts counts(grids), totals(grids);
-    std::optional<bocp::AnalysisWriter> output;
-    if (rank == 0) {
-      auto attributes = reader.attributes();
-      attributes.emplace("first_step", options.first);
-      attributes.emplace("last_step", options.last);
-      attributes.emplace("include_equilibration", static_cast<std::uint8_t>(options.equilibration));
-      output.emplace(options.analysis_output, options.overwrite, attributes, grids, spheres, ik_grid, options.whole_system, frames.size());
-    }
-    for (std::size_t batch = 0; batch < frames.size(); batch += ranks) {
-      const int active = static_cast<int>(std::min<std::size_t>(frames.size() - batch, ranks));
-      if (rank < active) {
-        const auto frame         = frames[batch + rank];
+    auto attributes = reader.attributes();
+    attributes.emplace("first_step", options.first);
+    attributes.emplace("last_step", options.last);
+    attributes.emplace("include_equilibration", static_cast<std::uint8_t>(options.equilibration));
+    // Reserve the directory immediately before the collective open. The pair
+    // extent pass can take substantial time after the initial path check.
+    if (rank == 0 && !std::filesystem::create_directory(options.analysis_output)) { check_existing_output(options); }
+    bocp::AnalysisWriter output(options.analysis_output, rank, attributes, grids, spheres, ik_grid, options.whole_system, frames.size());
+
+    // Split each batch into contiguous blocks, including the short final batch.
+    // Ranks without rows still participate in collective writes and reductions.
+    const auto capacity = output.block_size() * ranks;
+    for (std::size_t batch = 0; batch < frames.size(); batch += capacity) {
+      const auto size  = std::min(frames.size() - batch, capacity);
+      const auto extra = static_cast<int>(size % ranks);
+      const auto start = batch + rank * (size / ranks) + std::min(rank, extra);
+      const auto rows  = size / ranks + (rank < extra ? 1U : 0U);
+      for (std::size_t row = start; row < start + rows; ++row) {
+        const auto frame         = frames[row];
         const bool pressure      = (options.spheres != 0U) && reader.phases()[frame] == 1;
         const bool read_force    = options.whole_system || pressure;
         const bool read_velocity = read_force || options.ik_shells != 0U;
         reader.read(frame, state.position, read_velocity ? &state.velocity : nullptr, read_force ? &state.force : nullptr);
         if (options.whole_system) { values = bocp::observe(state, std::nullopt, samples[frame].wall_virial).values(); }
-        if (options.profiles()) { counts = bocp::count_profiles(state.position, grids); }
+        if (options.profiles()) {
+          counts = bocp::count_profiles(state.position, grids);
+          accumulate(counts.fp, totals.fp);
+          accumulate(counts.fc, totals.fc);
+          accumulate(counts.cab, totals.cab);
+          accumulate(counts.mab, totals.mab);
+        }
         if (options.ik_shells != 0U) { ik = bocp::ik_pressures(state.position, state.velocity, ik_grid); }
         if (pressure) { pressures = bocp::sphere_pressures(state, spheres); }
+        output.append(reader.steps()[frame], reader.phases()[frame], counts, pressures, ik, options.whole_system ? &samples[frame] : nullptr, values);
       }
-      for (int source = 0; source < active; ++source) {
-        if (rank != 0 && rank != source) { continue; }
-        const auto frame = frames[batch + source];
-        const auto step  = reader.steps()[frame];
-        if (options.whole_system) { to_writer(values, MPI_DOUBLE, source, rank); }
-        collect_counts(counts.fp, totals.fp, source, rank);
-        collect_counts(counts.fc, totals.fc, source, rank);
-        collect_counts(counts.cab, totals.cab, source, rank);
-        collect_counts(counts.mab, totals.mab, source, rank);
-        if (!spheres.empty() && reader.phases()[frame] == 1) {
-          for (const auto& [name, field] : bocp::sphere_fields) { to_writer(pressures.*field, MPI_DOUBLE, source, rank); }
-        }
-        if (options.ik_shells != 0U) {
-          for (const auto& [name, field] : bocp::ik_fields) { to_writer(ik.*field, MPI_DOUBLE, source, rank); }
-        }
-        if (output) { output->write(step, reader.phases()[frame], counts, pressures, ik, options.whole_system ? &samples[frame] : nullptr, values); }
-      }
+      output.write_block(start, rows, batch + size == frames.size());
     }
-    if (output) { output->finish(grids, totals); }
+    reduce_counts(totals.fp, rank);
+    reduce_counts(totals.fc, rank);
+    reduce_counts(totals.cab, rank);
+    reduce_counts(totals.mab, rank);
+    output.finish(grids, totals);
   }
 }    // namespace
 

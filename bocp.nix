@@ -2,11 +2,9 @@
   lib,
   stdenv,
   cmake,
-  pkg-config,
   mpi,
   argparse,
   nlohmann_json,
-  hdf5-mpi,
   adios2,
   python3,
   mpiCheckPhaseHook,
@@ -19,6 +17,12 @@
 assert lib.assertMsg (
   !enablePgo || (stdenv.cc.isGNU && stdenv.buildPlatform.canExecute stdenv.hostPlatform)
 ) "BOCP PGO needs GCC and a build machine that can run the training executables";
+let
+  testPython = python3.withPackages (ps: [
+    ps.adios2
+    ps.numpy
+  ]);
+in
 stdenv.mkDerivation {
   pname = "bocp";
   version = "0.2.3";
@@ -50,23 +54,25 @@ stdenv.mkDerivation {
       || lib.hasSuffix ".py" name;
   };
 
-  nativeBuildInputs = [
-    cmake
-    pkg-config
-  ]
-  ++ lib.optional enablePgo mpiCheckPhaseHook;
+  nativeBuildInputs = [ cmake ] ++ lib.optional enablePgo mpiCheckPhaseHook;
   buildInputs = [
     mpi
     argparse
     nlohmann_json
     adios2
-    hdf5-mpi
   ];
-  nativeCheckInputs = [ (python3.withPackages (ps: [ ps.h5py ])) ];
+  passthru.testPython = testPython;
   doCheck = true;
-  env = lib.optionalAttrs (arch != null) { NIX_CFLAGS_COMPILE = "-march=${arch}"; };
+  # BP5 uses MPI shared-memory windows. UCX probes /sys/class/net, which
+  # is absent in the Nix sandbox. Leave the installed MPI defaults alone.
+  env = {
+    OMPI_MCA_osc = "^ucx";
+  }
+  // lib.optionalAttrs (arch != null) { NIX_CFLAGS_COMPILE = "-march=${arch}"; };
   cmakeFlags = [
     "-DBUILD_TESTING=ON"
+    # Keep the Python environment's copy of libadios2 off the C++ search path.
+    (lib.cmakeFeature "Python3_EXECUTABLE" (lib.getExe testPython))
     (lib.cmakeBool "BOCP_FAST" fastMath)
     (lib.cmakeFeature "BOCP_FORCE_TILE_SIZE" (toString forceTileSize))
     (lib.cmakeFeature "BOCP_PGO_MODE" (if enablePgo then "generate" else "off"))

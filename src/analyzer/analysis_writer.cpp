@@ -7,237 +7,208 @@
 #include "schema.hpp"
 #include "trajectory_reader.hpp"
 
-#include <H5Apublic.h>
-#include <H5Dpublic.h>
-#include <H5Fpublic.h>
-#include <H5Gpublic.h>
-#include <H5Ipublic.h>
-#include <H5Ppublic.h>
-#include <H5Spublic.h>
-#include <H5Tpublic.h>
-#include <H5public.h>
-#include <array>
+#include <adios2/common/ADIOSBaseTypes.h>
+#include <adios2/common/ADIOSTypes.h>
+#include <adios2/cxx/ADIOS.h>
+#include <adios2/cxx/Engine.h>
+#include <adios2/cxx/IO.h>
+#include <adios2/cxx/Variable.h>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mpi.h>
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
-#include <utility>
 #include <variant>
 #include <vector>
 
 namespace bocp {
   namespace {
-    constexpr std::uint32_t analysis_schema = 1;
-
-    void check(const herr_t status, const char* operation) {
-      if (status < 0) { throw std::runtime_error(std::string("HDF5: ") + operation); }
-    }
-
-    // Each HDF5 identifier owns exactly one reference. Explicitly check
-    // dataset and file closes on the success path, including delayed I/O errors.
-    class Handle {
-     public:
-      Handle(const hid_t id, herr_t (*close)(hid_t)) : id_(id), close_(close) {
-        if (id_ < 0) { throw std::runtime_error("HDF5: cannot create or open object"); }
-      }
-      Handle(const Handle&)            = delete;
-      Handle& operator=(const Handle&) = delete;
-      Handle(Handle&& other) noexcept(true) : id_(std::exchange(other.id_, -1)), close_(other.close_) {}
-      Handle& operator=(Handle&&) = delete;
-      ~Handle() {
-        if (id_ >= 0) { close_(id_); }
-      }
-      [[nodiscard]] hid_t get() const noexcept(true) { return id_; }
-      void close() { check(close_(std::exchange(id_, -1)), "close"); }
-
-     private:
-      hid_t id_;
-      herr_t (*close_)(hid_t);
-    };
+    constexpr std::uint32_t analysis_schema = 2;
 
     template <class T>
-    hid_t type() {
-      if constexpr (std::is_same_v<T, std::uint8_t>) {
-        return H5T_NATIVE_UINT8;
-      } else if constexpr (std::is_same_v<T, std::uint32_t>) {
-        return H5T_NATIVE_UINT32;
-      } else if constexpr (std::is_same_v<T, std::uint64_t>) {
-        return H5T_NATIVE_UINT64;
-      } else {
-        static_assert(std::is_same_v<T, double>);
-        return H5T_NATIVE_DOUBLE;
-      }
-    }
-
-    void attribute(const hid_t location, const std::string& name, const Attribute& value) {
-      const Handle space(H5Screate(H5S_SCALAR), H5Sclose);
-      const auto write = [&](const hid_t datatype, const void* ptr) {
-        const Handle attr(H5Acreate2(location, name.c_str(), datatype, space.get(), H5P_DEFAULT, H5P_DEFAULT), H5Aclose);
-        check(H5Awrite(attr.get(), datatype, ptr), "write attribute");
-      };
-      std::visit(
-          [&]<class T>(const T& v) {
-            if constexpr (std::is_same_v<T, std::string>) {
-              const Handle str(H5Tcopy(H5T_C_S1), H5Tclose);
-              check(H5Tset_size(str.get(), H5T_VARIABLE), "string size");
-              check(H5Tset_cset(str.get(), H5T_CSET_UTF8), "string encoding");
-              const char* text = v.c_str();
-              write(str.get(), static_cast<const void*>(&text));
-            } else {
-              write(type<T>(), &v);
-            }
-          },
-          value);
-    }
-
-    Handle group(const hid_t location, const char* name) {
-      return {H5Gcreate2(location, name, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT), H5Gclose};
-    }
-
-    template <class T>
-    void vector_dataset(const hid_t location, const char* name, const std::vector<T>& values) {
-      const hsize_t length = values.size();
-      const Handle space(H5Screate_simple(1, &length, nullptr), H5Sclose);
-      Handle dataset(H5Dcreate2(location, name, type<T>(), space.get(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT), H5Dclose);
-      check(H5Dwrite(dataset.get(), type<T>(), H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()), "write vector");
-      dataset.close();
-    }
-
     struct Series {
-      Handle space, memory, dataset;
-      std::array<hsize_t, 2> count;
-      hid_t datatype;
-      Series(const hid_t file, const std::string& name, const hid_t dtype, const hsize_t frames, const hsize_t columns) :
-          space(H5Screate_simple(columns == 0 ? 1 : 2, std::array<hsize_t, 2>{frames, columns}.data(), nullptr), H5Sclose),
-          memory(H5Screate_simple(1, std::array<hsize_t, 1>{columns == 0 ? 1 : columns}.data(), nullptr), H5Sclose),
-          dataset(H5Dcreate2(file, name.c_str(), dtype, space.get(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT), H5Dclose), count{1, columns},
-          datatype(dtype) {}
-      void write(const hsize_t row, const void* data) const {
-        const std::array<hsize_t, 2> offset{row, 0};
-        check(H5Sselect_hyperslab(space.get(), H5S_SELECT_SET, offset.data(), nullptr, count.data(), nullptr), "select frame");
-        check(H5Dwrite(dataset.get(), datatype, memory.get(), space.get(), H5P_DEFAULT, data), "write frame");
+      adios2::Variable<T> variable;
+      std::size_t columns;
+      std::vector<T> buffer;
+
+      void write(adios2::Engine& engine, const std::size_t start, const std::size_t rows) {
+        if (buffer.size() != rows * std::max<std::size_t>(1, columns)) { throw std::runtime_error("Incomplete analysis block"); }
+        if (rows == 0) { return; }
+        if (columns == 0) {
+          variable.SetSelection({{start}, {rows}});
+        } else {
+          variable.SetSelection({{start, 0}, {rows, columns}});
+        }
+        engine.Put(variable, buffer.data(), adios2::Mode::Sync);
+        buffer.clear();
       }
     };
   }    // namespace
 
   struct AnalysisWriter::File {
-    Handle handle;
-    std::map<std::string, Series> series;
-    std::size_t frames, row{};
+    adios2::ADIOS adios{MPI_COMM_WORLD};
+    adios2::IO io = adios.DeclareIO("analysis");
+    adios2::Engine engine;
+    std::map<std::string, std::variant<Series<std::uint8_t>, Series<std::uint64_t>, Series<double>>> series;
+    std::size_t frames, row_bytes{};
+    bool root;
     std::vector<double> unavailable;
 
-    File(const std::string& path, const bool overwrite, const std::size_t size) :
-        handle(H5Fcreate(path.c_str(), overwrite ? H5F_ACC_TRUNC : H5F_ACC_EXCL, H5P_DEFAULT, H5P_DEFAULT), H5Fclose), frames(size) {}
-    void define(const std::string& path, const hid_t datatype, const std::size_t columns = 0) {
-      series.try_emplace(path, handle.get(), path, datatype, frames, columns);
+    File(const std::size_t size, const int rank) : frames(size), root(rank == 0) { io.SetEngine("BP5"); }
+
+    template <class T>
+    void define(const std::string& name, const std::size_t columns = 0) {
+      adios2::Dims shape{frames};
+      if (columns != 0) { shape.push_back(columns); }
+      series.emplace(name, Series<T>{io.DefineVariable<T>(name, shape), columns, {}});
+      row_bytes += sizeof(T) * std::max<std::size_t>(1, columns);
     }
-    void write(const std::string& path, const void* data) const { series.at(path).write(row, data); }
+
+    template <class T>
+    void append(const std::string& name, const T value) {
+      std::get<Series<T>>(series.at(name)).buffer.push_back(value);
+    }
+
+    template <class T>
+    void append(const std::string& name, const std::vector<T>& values) {
+      auto& buffer = std::get<Series<T>>(series.at(name)).buffer;
+      buffer.insert(buffer.end(), values.begin(), values.end());
+    }
+
+    template <class T>
+    void vector(const std::string& name, const std::vector<T>& values) {
+      if (!root) { return; }
+      const auto n  = values.size();
+      auto variable = io.DefineVariable<T>(name, {n}, {0}, {n}, adios2::ConstantDims);
+      engine.Put(variable, values.data(), adios2::Mode::Sync);
+    }
   };
 
   AnalysisWriter::~AnalysisWriter() = default;
 
-  AnalysisWriter::AnalysisWriter(const std::string& path, const bool overwrite, const Attributes& attributes, const ProfileGrids& grids,
+  AnalysisWriter::AnalysisWriter(const std::string& path, const int rank, const Attributes& attributes, const ProfileGrids& grids,
                                  const std::span<const PressureSphere> spheres, const IKGrid& ik, const bool whole_system, const std::size_t frames) :
-      file_(std::make_unique<File>(path, overwrite, frames)) {
+      file_(std::make_unique<File>(frames, rank)) {
     auto& file = *file_;
-    attribute(file.handle.get(), "analysis_schema", analysis_schema);
-    attribute(file.handle.get(), "frames", static_cast<std::uint64_t>(frames));
-    for (const auto& [key, value] : attributes) { attribute(file.handle.get(), key, value); }
-    file.define("step", H5T_NATIVE_UINT64);
-    file.define("phase", H5T_NATIVE_UINT8);
+    auto& io   = file.io;
+    io.DefineAttribute("analysis_schema", analysis_schema);
+    io.DefineAttribute("frames", static_cast<std::uint64_t>(frames));
+    for (const auto& [key, value] : attributes) {
+      std::visit(
+          [&](const auto& scalar) {
+            io.DefineAttribute(key, scalar);
+          },
+          value);
+    }
+    file.engine = io.Open(path, adios2::Mode::Write);
+    file.engine.BeginStep();
+    file.define<std::uint64_t>("step");
+    file.define<std::uint8_t>("phase");
     if (whole_system) {
-      const auto system = group(file.handle.get(), "whole_system");
-      file.define("whole_system/phase_step", H5T_NATIVE_UINT64);
-      file.define("whole_system/time", H5T_NATIVE_DOUBLE);
-      for (const auto* name : observable_names) { file.define(std::string("whole_system/") + name, H5T_NATIVE_DOUBLE); }
+      file.define<std::uint64_t>("whole_system/phase_step");
+      file.define<double>("whole_system/time");
+      for (const auto* name : observable_names) { file.define<double>(std::string("whole_system/") + name); }
     }
     if (!spheres.empty()) {
-      const auto pressure = group(file.handle.get(), "spheres");
       std::vector<double> radii;
       for (const auto& sphere : spheres) { radii.push_back(grids.radius * sphere.radius_fraction); }
-      vector_dataset(pressure.get(), "radii", radii);
+      file.vector("spheres/radii", radii);
       file.unavailable.assign(spheres.size(), std::numeric_limits<double>::quiet_NaN());
-      for (const auto& [name, field] : sphere_fields) { file.define(std::string("spheres/") + name, H5T_NATIVE_DOUBLE, spheres.size()); }
+      for (const auto& [name, field] : sphere_fields) { file.define<double>(std::string("spheres/") + name, spheres.size()); }
     }
-    const auto profile = [&](const char* name, const RadialGrid& grid) {
-      auto g = group(file.handle.get(), name);
-      attribute(g.get(), "dr", grid.dr);
-      vector_dataset(g.get(), "bin_edges", grid.edges);
-      return g;
+    const auto profile = [&](const std::string& name, const RadialGrid& grid) {
+      io.DefineAttribute(name + "/dr", grid.dr);
+      file.vector(name + "/bin_edges", grid.edges);
     };
     if (ik.radial.bins() != 0U) {
-      const auto g           = profile("ik", ik.radial);
+      profile("ik", ik.radial);
       const bool accelerated = ik.algorithm == IKAlgorithm::accelerated;
-      attribute(g.get(), "algorithm", std::string(accelerated ? "accelerated" : "direct"));
-      if (accelerated) { attribute(g.get(), "chebyshev_terms", static_cast<std::uint32_t>(ik_terms)); }
-      vector_dataset(g.get(), "shell_volumes", ik.volumes);
-      for (const auto& [name, field] : ik_fields) { file.define(std::string("ik/") + name, H5T_NATIVE_DOUBLE, ik.radial.bins()); }
+      io.DefineAttribute("ik/algorithm", std::string(accelerated ? "accelerated" : "direct"));
+      if (accelerated) { io.DefineAttribute("ik/chebyshev_terms", static_cast<std::uint32_t>(ik_terms)); }
+      file.vector("ik/shell_volumes", ik.volumes);
+      for (const auto& [name, field] : ik_fields) { file.define<double>(std::string("ik/") + name, ik.radial.bins()); }
     }
     if (grids.fp.bins() != 0U) {
       profile("f_p", grids.fp);
-      file.define("f_p/counts", H5T_NATIVE_UINT64, grids.fp.bins());
+      file.define<std::uint64_t>("f_p/counts", grids.fp.bins());
     }
     if (grids.fc.bins() != 0U) {
       profile("f_c", grids.fc);
-      file.define("f_c/counts", H5T_NATIVE_UINT64, grids.fc.bins());
+      file.define<std::uint64_t>("f_c/counts", grids.fc.bins());
     }
     if (grids.g.bins() != 0U) {
-      const auto g    = profile("g", grids.g);
+      profile("g", grids.g);
       const bool core = grids.mode == ReferenceMode::core;
-      attribute(g.get(), "mode", std::string(core ? "core" : "border"));
-      attribute(g.get(), "s_max", grids.g.edges.back());
-      if (core) { attribute(g.get(), "core_radius", grids.core_radius); }
-      file.define("g/cab", H5T_NATIVE_UINT64, grids.g.bins());
-      file.define("g/mab", H5T_NATIVE_UINT64, grids.g.bins());
+      io.DefineAttribute("g/mode", std::string(core ? "core" : "border"));
+      io.DefineAttribute("g/s_max", grids.g.edges.back());
+      if (core) { io.DefineAttribute("g/core_radius", grids.core_radius); }
+      file.define<std::uint64_t>("g/cab", grids.g.bins());
+      file.define<std::uint64_t>("g/mab", grids.g.bins());
     }
   }
 
-  void AnalysisWriter::write(const std::uint64_t step, const std::uint8_t phase, const ProfileCounts& counts, const SpherePressures& spheres,
-                             const IKPressures& ik, const FrameSample* sample, const Observables::Values& values) {
+  std::size_t AnalysisWriter::block_size() const noexcept(true) {
+    constexpr std::size_t buffer_bytes = 8UZ * 1024 * 1024;
+    return std::max<std::size_t>(1, buffer_bytes / file_->row_bytes);
+  }
+
+  void AnalysisWriter::append(const std::uint64_t step, const std::uint8_t phase, const ProfileCounts& counts, const SpherePressures& spheres,
+                              const IKPressures& ik, const FrameSample* sample, const Observables::Values& values) {
     auto& file = *file_;
-    file.write("step", &step);
-    file.write("phase", &phase);
-    if (!counts.fp.empty()) { file.write("f_p/counts", counts.fp.data()); }
-    if (!counts.fc.empty()) { file.write("f_c/counts", counts.fc.data()); }
+    file.append("step", step);
+    file.append("phase", phase);
+    if (!counts.fp.empty()) { file.append("f_p/counts", counts.fp); }
+    if (!counts.fc.empty()) { file.append("f_c/counts", counts.fc); }
     if (!counts.cab.empty()) {
-      file.write("g/cab", counts.cab.data());
-      file.write("g/mab", counts.mab.data());
+      file.append("g/cab", counts.cab);
+      file.append("g/mab", counts.mab);
     }
     if (!ik.pressure_rr.empty()) {
-      for (const auto& [name, field] : ik_fields) { file.write(std::string("ik/") + name, (ik.*field).data()); }
+      for (const auto& [name, field] : ik_fields) { file.append(std::string("ik/") + name, ik.*field); }
     }
     if (!spheres.pressure.empty()) {
-      for (const auto& [name, field] : sphere_fields) {
-        file.write(std::string("spheres/") + name, phase == 1 ? (spheres.*field).data() : file.unavailable.data());
-      }
+      for (const auto& [name, field] : sphere_fields) { file.append(std::string("spheres/") + name, phase == 1 ? spheres.*field : file.unavailable); }
     }
     if (sample != nullptr) {
-      file.write("whole_system/phase_step", &sample->phase_step);
-      file.write("whole_system/time", &sample->time);
+      file.append("whole_system/phase_step", sample->phase_step);
+      file.append("whole_system/time", sample->time);
       for (std::size_t i = 0; i < values.size(); ++i) {
         if (!finite_binary64(values[i])) { throw std::runtime_error("Nonfinite whole-system observable"); }
-        file.write(std::string("whole_system/") + observable_names[i], &values[i]);
+        file.append(std::string("whole_system/") + observable_names[i], values[i]);
       }
     }
-    ++file.row;
+  }
+
+  void AnalysisWriter::write_block(const std::size_t start, const std::size_t rows, const bool last) {
+    auto& file = *file_;
+    for (auto& [name, series] : file.series) {
+      std::visit(
+          [&](auto& field) {
+            field.write(file.engine, start, rows);
+          },
+          series);
+    }
+    // Keep a single global frame dimension across all batches. EndStep drains the last batch.
+    if (!last) { file.engine.PerformDataWrite(); }
   }
 
   void AnalysisWriter::finish(const ProfileGrids& grids, const ProfileCounts& totals) {
     auto& file = *file_;
-    if (file.row != file.frames) { throw std::runtime_error("Incomplete analysis"); }
-    if (!totals.fp.empty()) { vector_dataset(file.handle.get(), "f_p/values", normalized_profile(grids.fp, totals.fp, file.frames)); }
-    if (!totals.fc.empty()) { vector_dataset(file.handle.get(), "f_c/values", normalized_profile(grids.fc, totals.fc, file.frames)); }
-    if (!totals.cab.empty()) {
-      vector_dataset(file.handle.get(), "g/cab_total", totals.cab);
-      vector_dataset(file.handle.get(), "g/mab_total", totals.mab);
-      vector_dataset(file.handle.get(), "g/values", normalized_profile(grids.g, totals.cab, file.frames, totals.mab));
+    if (file.root) {
+      if (!totals.fp.empty()) { file.vector("f_p/values", normalized_profile(grids.fp, totals.fp, file.frames)); }
+      if (!totals.fc.empty()) { file.vector("f_c/values", normalized_profile(grids.fc, totals.fc, file.frames)); }
+      if (!totals.cab.empty()) {
+        file.vector("g/cab_total", totals.cab);
+        file.vector("g/mab_total", totals.mab);
+        file.vector("g/values", normalized_profile(grids.g, totals.cab, file.frames, totals.mab));
+      }
     }
-    for (auto& [key, series] : file.series) { series.dataset.close(); }
-    file.handle.close();
+    file.engine.EndStep();
+    file.engine.Close();
   }
 }    // namespace bocp

@@ -200,7 +200,6 @@ in
 
       nativeBuildInputs = with pkgs; [
         cmake
-        pkg-config
         python3
         gitMinimal
         config.build.wrapper
@@ -209,7 +208,6 @@ in
         pkgs.mpi
         pkgs.adios2
         pkgs.argparse
-        pkgs.hdf5-mpi
         pkgs.nlohmann_json
         llvm.openmp
       ];

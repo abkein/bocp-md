@@ -9,7 +9,7 @@ import subprocess
 from itertools import pairwise
 from pathlib import Path
 
-import h5py
+import adios2
 import numpy as np
 
 SIMULATION_FIELDS = [
@@ -83,50 +83,60 @@ def main():
     def profile_path(path, suffix):
         return path.with_name(path.stem + "-" + suffix)
 
-    def h5_frames(dataset):
-        with h5py.File(dataset) as f:
-            assert f.attrs["analysis_schema"] == f.attrs["trajectory_schema"] == 1
-            assert f.attrs["analysis_schema"].dtype == f.attrs["trajectory_schema"].dtype == "uint32"
-            n = f.attrs["frames"]
-            assert f["step"].shape == f["phase"].shape == (n,)
-            assert f["step"].dtype == "uint64" and f["phase"].dtype == "uint8"
-            columns = {key: f[key][:].tolist() for key in ("step", "phase")}
-            if "whole_system" in f:
-                assert set(f["whole_system"]) == set(SIMULATION_FIELDS[2:-1])
-                for name, data in f["whole_system"].items():
-                    assert data.shape == (n,)
-                    assert data.dtype == ("uint64" if name == "phase_step" else "float64")
-                    columns[name] = data[:].tolist()
-            if "spheres" in f:
-                spheres = f["spheres"]
-                radii = spheres["radii"][:]
-                assert radii[0] == f.attrs["radius"] and all(a > b for a, b in pairwise(radii))
-                for name, data in spheres.items():
-                    if name != "radii":
-                        assert data.dtype == "float64" and data.shape == (n, len(radii))
-                        columns["sphere_" + name] = data[:].tolist()
-            for key, name in (
-                ("f_p/counts", "fp_counts"),
-                ("f_c/counts", "fc_counts"),
-                ("g/cab", "g_cab"),
-                ("g/mab", "g_mab"),
-            ):
-                if key in f:
-                    assert f[key].dtype == "uint64" and f[key].shape[0] == n
-                    columns[name] = f[key][:].tolist()
-            return [dict(zip(columns, values, strict=True)) for values in zip(*columns.values(), strict=True)]
+    def read_analysis(path):
+        assert (path / "md.idx").is_file()
+        with adios2.FileReader(str(path)) as reader:
+            assert reader.num_steps() == 1
+            arrays = {name: reader.read(name) for name in reader.available_variables()}
+            attrs = {name: reader.read_attribute(name) for name in reader.available_attributes()}
+        assert attrs["analysis_schema"] == 2 and attrs["trajectory_schema"] == 1
+        assert attrs["analysis_schema"].dtype == attrs["trajectory_schema"].dtype == "uint32"
+        return arrays, attrs
+
+    def group(items, prefix):
+        return {key.removeprefix(prefix + "/"): value for key, value in items.items() if key.startswith(prefix + "/")}
+
+    def bp_frames(dataset):
+        f, attrs = read_analysis(dataset)
+        n = attrs["frames"]
+        assert f["step"].shape == f["phase"].shape == (n,)
+        assert f["step"].dtype == "uint64" and f["phase"].dtype == "uint8"
+        columns = {key: f[key].tolist() for key in ("step", "phase")}
+        if system := group(f, "whole_system"):
+            assert set(system) == set(SIMULATION_FIELDS[2:-1])
+            for name, data in system.items():
+                assert data.shape == (n,)
+                assert data.dtype == ("uint64" if name == "phase_step" else "float64")
+                columns[name] = data.tolist()
+        if spheres := group(f, "spheres"):
+            radii = spheres["radii"]
+            assert radii[0] == attrs["radius"] and all(a > b for a, b in pairwise(radii))
+            for name, data in spheres.items():
+                if name != "radii":
+                    assert data.dtype == "float64" and data.shape == (n, len(radii))
+                    columns["sphere_" + name] = data.tolist()
+        for key, name in (
+            ("f_p/counts", "fp_counts"),
+            ("f_c/counts", "fc_counts"),
+            ("g/cab", "g_cab"),
+            ("g/mab", "g_mab"),
+        ):
+            if key in f:
+                assert f[key].dtype == "uint64" and f[key].shape[0] == n
+                columns[name] = f[key].tolist()
+        return [dict(zip(columns, values, strict=True)) for values in zip(*columns.values(), strict=True)]
 
     def analysis_frames(output):
-        return h5_frames(profile_path(output, "analysis.h5"))
+        return bp_frames(profile_path(output, "analysis.bp"))
 
     def check_metadata(output):
         metadata = read_metadata(output)
-        with h5py.File(profile_path(output, "analysis.h5")) as f:
-            for name, value in metadata.items():
-                if name != "elapsed_seconds":
-                    assert f.attrs[name] == value, (name, f.attrs[name], value)
-            assert 0 <= f.attrs["equilibration_start"] <= f.attrs["production_start"] <= f.attrs["production_end"]
-        for suffix in ("analysis.json", "whole-system.csv", "analysis.bp"):
+        _, attrs = read_analysis(profile_path(output, "analysis.bp"))
+        for name, value in metadata.items():
+            if name != "elapsed_seconds":
+                assert attrs[name] == value, (name, attrs[name], value)
+        assert 0 <= attrs["equilibration_start"] <= attrs["production_start"] <= attrs["production_end"]
+        for suffix in ("analysis.json", "whole-system.csv", "analysis.h5"):
             assert not profile_path(output, suffix).exists()
 
     def check_system_rows(offline, driver):
@@ -631,19 +641,18 @@ def main():
 
     def verify_profiles(path, steps):
         """Reconstruct normalized values independently from per-frame counts and edges."""
-        with h5py.File(profile_path(path, "analysis.h5")) as f:
-            summary = {k: f.attrs[k] for k in ("frames", "radius")}
-            for key in ("f_p", "f_c", "g"):
-                if key in f:
-                    group = f[key]
-                    summary[key] = dict(group.attrs)
-                    for name in ("bin_edges", "values"):
-                        assert group[name].dtype == "float64"
-                        summary[key][name] = group[name][:].tolist()
-                    if key == "g":
-                        for name in ("cab", "mab"):
-                            assert group[name + "_total"].dtype == "uint64"
-                            summary[key][name] = group[name + "_total"][:].tolist()
+        f, attrs = read_analysis(profile_path(path, "analysis.bp"))
+        summary = {k: attrs[k] for k in ("frames", "radius")}
+        for key in ("f_p", "f_c", "g"):
+            if profile_data := group(f, key):
+                summary[key] = group(attrs, key)
+                for name in ("bin_edges", "values"):
+                    assert profile_data[name].dtype == "float64"
+                    summary[key][name] = profile_data[name].tolist()
+                if key == "g":
+                    for name in ("cab", "mab"):
+                        assert profile_data[name + "_total"].dtype == "uint64"
+                        summary[key][name] = profile_data[name + "_total"].tolist()
         assert summary["frames"] == len(steps) and summary["radius"] == 2
         assert "pressure_radii_over_R" not in summary
         frames = analysis_frames(path)
@@ -693,17 +702,34 @@ def main():
         ranks=3,
     )
     verify_profiles(output, [2, 4, 5, 7])
+    with adios2.FileReader(str(profile_path(output, "analysis.bp"))) as reader:
+        for name in ("step", "f_c/counts", "spheres/pressure", "g/cab"):
+            blocks = reader.all_blocks_info(name)[0]
+            assert {int(block["WriterID"]) for block in blocks} == {0, 1, 2}
     for row in analysis_frames(output):
         for key, values in row.items():
             if key.startswith("sphere_"):
                 assert all(math.isnan(value) == (row["phase"] == 0) for value in values)
-    with h5py.File(profile_path(output, "analysis.h5")) as f:
-        assert (f.attrs["first_step"], f.attrs["last_step"], f.attrs["include_equilibration"]) == (2, 7, 1)
-        assert "ik" not in f
+    f, attrs = read_analysis(profile_path(output, "analysis.bp"))
+    assert (attrs["first_step"], attrs["last_step"], attrs["include_equilibration"]) == (2, 7, 1)
+    assert not group(f, "ik")
+
+    # Three 300k-bin rows fit in each rank's 8 MiB block. The last row
+    # requires a second collective write with an idle rank.
+    analyze(output, "--include-equilibration", "--last-step", "11", "--fc-bins", "300000", "--overwrite", ranks=2)
+    with adios2.FileReader(str(profile_path(output, "analysis.bp"))) as reader:
+        assert reader.num_steps() == 1
+        assert reader.read("step").tolist() == [0, 2, 4, 5, 7, 9, 11]
+        assert len(reader.all_blocks_info("f_c/counts")[0]) == 3
+        counts = reader.read("f_c/counts")
+        assert counts.shape == (7, 300000) and np.all(counts.sum(axis=1) == 8)
+        np.testing.assert_allclose(
+            reader.read("f_c/values") * np.diff(reader.read("f_c/bin_edges") ** 3), counts.mean(axis=0), rtol=1e-9
+        )
 
     # Compare the same mixed phase window with one and three MPI ranks. The
     # shell trace integrates to the pair virial and twice the kinetic energy.
-    mixed = args.work_dir / "ik.h5"
+    mixed = args.work_dir / "ik.bp"
     ik_flags = ["--ik-shells", "32", "--include-equilibration", "--first-step", "2", "--last-step", "7", "--overwrite"]
     analyze(
         output,
@@ -720,45 +746,43 @@ def main():
         "--g-dr",
         "0.1",
     )
-    with h5py.File(mixed) as f:
-        assert set(f) == {"step", "phase", "whole_system", "spheres", "f_c", "f_p", "g", "ik"}
-        assert f["step"][:].tolist() == [2, 4, 5, 7] and f["phase"][:].tolist() == [0, 0, 1, 1]
-        ik = f["ik"]
-        assert ik.attrs["algorithm"] == "direct" and "chebyshev_terms" not in ik.attrs
-        assert ik.attrs["dr"] == f.attrs["radius"] / 32
-        edges = ik["bin_edges"][:]
-        volumes = ik["shell_volumes"][:]
-        np.testing.assert_array_equal(edges, f["f_c/bin_edges"][:])
-        np.testing.assert_allclose(volumes, 4 * math.pi / 3 * np.diff(edges**3), rtol=1e-13)
-        direct = {}
-        for axis in ("rr", "tt"):
-            for name in ("kinetic_", "pair_", "pressure_"):
-                field = ik[name + axis]
-                assert field.shape == (4, 32) and field.dtype == "float64"
-                direct[name + axis] = field[:]
-                assert np.all(np.isfinite(field[:])) and np.all(field[:] >= 0)
-            np.testing.assert_array_equal(
-                direct["pressure_" + axis], direct["kinetic_" + axis] + direct["pair_" + axis]
-            )
-        for name, factor in (("kinetic", 2), ("pair", 1)):
-            total = (direct[name + "_rr"] + 2 * direct[name + "_tt"]) @ volumes
-            np.testing.assert_allclose(
-                total, factor * f.attrs["particles"] * f["whole_system/" + name + "_per_ion"][:], rtol=2e-12
-            )
+    f, attrs = read_analysis(mixed)
+    assert {key.split("/")[0] for key in f} == {"step", "phase", "whole_system", "spheres", "f_c", "f_p", "g", "ik"}
+    assert f["step"].tolist() == [2, 4, 5, 7] and f["phase"].tolist() == [0, 0, 1, 1]
+    ik = group(f, "ik")
+    assert attrs["ik/algorithm"] == "direct" and "ik/chebyshev_terms" not in attrs
+    assert attrs["ik/dr"] == attrs["radius"] / 32
+    edges = ik["bin_edges"]
+    volumes = ik["shell_volumes"]
+    np.testing.assert_array_equal(edges, f["f_c/bin_edges"])
+    np.testing.assert_allclose(volumes, 4 * math.pi / 3 * np.diff(edges**3), rtol=1e-13)
+    direct = {}
+    for axis in ("rr", "tt"):
+        for name in ("kinetic_", "pair_", "pressure_"):
+            field = ik[name + axis]
+            assert field.shape == (4, 32) and field.dtype == "float64"
+            direct[name + axis] = field
+            assert np.all(np.isfinite(field)) and np.all(field >= 0)
+        np.testing.assert_array_equal(direct["pressure_" + axis], direct["kinetic_" + axis] + direct["pair_" + axis])
+    for name, factor in (("kinetic", 2), ("pair", 1)):
+        total = (direct[name + "_rr"] + 2 * direct[name + "_tt"]) @ volumes
+        np.testing.assert_allclose(
+            total, factor * attrs["particles"] * f["whole_system/" + name + "_per_ion"], rtol=2e-12
+        )
 
     analyze(output, *ik_flags, "--analysis-output", str(mixed), "--ik-algorithm", "accelerated", ranks=3)
-    with h5py.File(mixed) as f:
-        assert set(f) == {"step", "phase", "ik"}
-        assert f["ik"].attrs["algorithm"] == "accelerated" and f["ik"].attrs["chebyshev_terms"] == 16
-        for key, expected in direct.items():
-            np.testing.assert_allclose(f["ik/" + key][:], expected, rtol=1e-10, atol=2e-12)
+    f, attrs = read_analysis(mixed)
+    assert {key.split("/")[0] for key in f} == {"step", "phase", "ik"}
+    assert attrs["ik/algorithm"] == "accelerated" and attrs["ik/chebyshev_terms"] == 16
+    for key, expected in direct.items():
+        np.testing.assert_allclose(f["ik/" + key], expected, rtol=1e-10, atol=2e-12)
 
     for mode in ("unsupported", "conflict"):
         invalid_bp = args.work_dir / (mode + ".bp")
         invoke([mode, str(invalid_bp)], binary=args.trajectory_check)
         failure = analyze(invalid_bp, "--fc-bins", "2", "--overwrite", success=False)
         assert "Unsupported BOCP trajectory schema" in failure.stderr
-        assert not profile_path(invalid_bp, "analysis.h5").exists()
+        assert not profile_path(invalid_bp, "analysis.bp").exists()
 
     fixture = args.work_dir / "radial-fixture.bp"
     invoke(["fixture", str(fixture)], binary=args.trajectory_check)
@@ -844,7 +868,7 @@ def main():
     assert analysis_frames(fixture) == saved_density
     failure = analyze(fixture, "--g-dr", "0.5", "--output-prefix", str(prefix), success=False)
     assert "--output-prefix" in failure.stderr and "--overwrite" in failure.stderr
-    custom = separate / "custom.h5"
+    custom = separate / "custom.bp"
     analyze(
         fixture,
         "--pressure-spheres",
@@ -855,7 +879,7 @@ def main():
         str(custom),
         "--overwrite",
     )
-    assert len(h5_frames(custom)) == 2
+    assert len(bp_frames(custom)) == 2
     failure = analyze(fixture, "--fp-dr", "1", "--output-prefix", str(fixture / "inside"), "--overwrite", success=False)
     assert "must be different files" in failure.stderr
 
@@ -930,8 +954,14 @@ def main():
         failure = analyze(fixture, "--radial-dr", "1", old, "old.csv", success=False)
         assert "was replaced" in failure.stderr
 
-    alias = profile_path(fixture, "analysis.h5")
-    alias.unlink()
+    alias = profile_path(fixture, "analysis.bp")
+    member = alias / "md.idx"
+    member.unlink()
+    member.hardlink_to(fixture / "md.idx")
+    before = member.read_bytes()
+    failure = analyze(fixture, "--g-dr", "0.5", "--overwrite", ranks=2, success=False)
+    assert "linked BP member" in failure.stderr and member.read_bytes() == before
+    shutil.rmtree(alias)
     alias.hardlink_to(fixture / "md.idx")
     before = alias.read_bytes()
     failure = analyze(fixture, "--g-dr", "0.5", "--overwrite", success=False)

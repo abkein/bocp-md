@@ -22,7 +22,6 @@ namespace bocp {
         pressure(n), kinetic(n), ion_ion(n), ion_background(n), ion_ion_restricted(n), pressure_restricted(n) {}
     std::vector<double> pressure, kinetic, ion_ion, ion_background, ion_ion_restricted, pressure_restricted;
   };
-  // Keep the order of the MPI transfers and the file fields in sync.
   inline constexpr std::array sphere_fields{std::pair{"pressure", &SpherePressures::pressure},
                                             std::pair{"kinetic", &SpherePressures::kinetic},
                                             std::pair{"ion_ion", &SpherePressures::ion_ion},

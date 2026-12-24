@@ -52,7 +52,7 @@
         // pgoPackage;
         devShells.default = pkgs.mkShell {
           inputsFrom = [ pkgs.bocp ];
-          packages = [ (pkgs.python3.withPackages (ps: [ ps.h5py ])) ];
+          packages = [ pkgs.bocp.testPython ];
         };
       }
     ));
