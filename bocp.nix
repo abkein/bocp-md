@@ -74,7 +74,7 @@ stdenv.mkDerivation {
   preBuild = lib.optionalString enablePgo ''
     (
       setupMpiCheck
-      export OMPI_MCA_btl=self
+      export OMPI_MCA_btl=self,sm
       cmake --build . --target train-pgo --parallel "$NIX_BUILD_CORES"
     )
     cmake . -DBOCP_PGO_MODE=use

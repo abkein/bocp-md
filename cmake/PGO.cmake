@@ -1,7 +1,7 @@
 set(BOCP_PGO_MODE off CACHE STRING "GCC profile-guided optimization stage")
 set_property(CACHE BOCP_PGO_MODE PROPERTY STRINGS off generate use)
 if(BOCP_PGO_MODE STREQUAL "off")
-  # On Fisher, wider vectors won without feedback. GCC's own width won with PGO.
+  # Wider vectors win without feedback. GCC's own width won with PGO.
   # This preference only uses instructions already enabled by the target toolchain.
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i.86)$")
     target_compile_options(bocp_force PRIVATE $<$<CONFIG:Release>:-mprefer-vector-width=256>)
@@ -30,8 +30,8 @@ foreach(target IN LISTS bocp_targets)
 endforeach()
 
 if(BOCP_PGO_MODE STREQUAL "generate")
-  # Sequential single-rank runs accumulate feedback in one directory. The two
-  # OpenMP workers update shared counters atomically.
+  # GCC merges the 4 ranks' profiles using file locks. Atomic updates protect
+  # counters shared by the two OpenMP threads in each rank.
   set(train "${CMAKE_COMMAND}" -E env OMP_NUM_THREADS=2 OMP_DYNAMIC=false OMP_PROC_BIND=false
       "${MPIEXEC_EXECUTABLE}" ${MPIEXEC_NUMPROC_FLAG} 4 ${MPIEXEC_PREFLAGS})
   set(driver ${train} $<TARGET_FILE:bocp> ${MPIEXEC_POSTFLAGS})
@@ -51,8 +51,8 @@ if(BOCP_PGO_MODE STREQUAL "generate")
     COMMAND ${analyzer} dense.bp --pressure-spheres 880 --output-prefix p880 --overwrite
     COMMAND ${analyzer} sparse.bp --whole-system --pressure-spheres 29 --fc-bins 29 --fp-dr .25
       --g-dr .25 --g-smax 2 --g-mode core --g-core-radius 8 --output-prefix mixed --overwrite
-    COMMAND ${analyzer} dense.bp --ik-shells 4 --last-step 2 --output-prefix ik-direct --overwrite
-    COMMAND ${analyzer} dense.bp --ik-shells 64 --ik-algorithm accelerated --last-step 2 --output-prefix ik-accelerated --overwrite
+    COMMAND ${analyzer} dense.bp --ik-shells 4 --last-step 30 --output-prefix ik-direct --overwrite
+    COMMAND ${analyzer} dense.bp --ik-shells 64 --ik-algorithm accelerated --last-step 30 --output-prefix ik-accelerated --overwrite
     WORKING_DIRECTORY "${training_dir}"
     DEPENDS bocp bocp-analyze VERBATIM USES_TERMINAL)
 endif()

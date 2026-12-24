@@ -76,8 +76,8 @@ nix build .#bocp-pgo   # GCC Release build with profile-guided optimization
 
 The PGO package trains on generated data during the build. It runs a force benchmark, sparse and dense MD, three
 pressure grids, a combined pressure and radial analysis, and both Irving–Kirkwood algorithms. Nine sequential
-launches use one MPI rank and two OpenMP threads. GCC collects counters with atomic updates and uses them in the
-final build. For a Nix overlay or a direct
+launches each use two MPI ranks and two OpenMP threads per rank. GCC uses file locks to merge profiles from both
+ranks and atomic updates within each rank. For a Nix overlay or a direct
 `callPackage` consumer, select the same package with `bocp.override { enablePgo = true; }`.
 
 The optional Nix argument `arch` sets `NIX_CFLAGS_COMPILE=-march=<arch>` for the whole build. For EPYC 7301,
